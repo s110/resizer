@@ -13,6 +13,7 @@ Verificado contra el código el 2026-08-23 (v1.0.1, commit `4b1421d`).
 | `src/plan.rs` | Lógica pura de planificación (sin I/O): crop, escala, control de bitrate | `src/plan.rs` |
 | `src/ffmpeg.rs` | Localizar/ejecutar ffmpeg y ffprobe, construir listas de argumentos | `src/ffmpeg.rs` |
 | `src/jobs.rs` | Pipeline de conversión de un archivo + cola multihilo para bulk | `src/jobs.rs` |
+| `src/scratch.rs` | Carpeta temporal del proceso, con un bloqueo que permite barrer las abandonadas | `src/scratch.rs` |
 | `src/install.rs` | Instalación de ffmpeg (gestores de paquetes o descarga directa) | `src/install.rs` |
 | `src/server.rs` | Servidor HTTP local de la GUI + API JSON | `src/server.rs` |
 | `src/ui.html` | Interfaz completa en una sola página (embebida con `include_str!`) | `src/server.rs` línea `const UI_HTML` |

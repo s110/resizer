@@ -22,6 +22,9 @@ Si no aparece nada, elige jpg o png, o instala un build de ffmpeg que incluya
 libwebp. Sin él, resizer marca esas fotos como fallidas con un mensaje que lo
 explica, en vez del error de ffmpeg.
 
+Las fotos **HEIC** del iPhone se guardan en mosaico y resizer todavía no las
+convierte: expórtalas antes a jpg o png. Si llega una, la rechaza con ese aviso.
+
 ## Instalación
 
 1. Descarga el archivo de tu sistema desde
@@ -67,7 +70,13 @@ Haz doble clic en `resizer`. Se abre el navegador con la interfaz:
 Con "Limitar peso" activado, tú solo dices el máximo de MB y la resolución
 máxima; la herramienta calcula sola el bitrate (codificación en dos pasadas)
 y, si el presupuesto es muy chico para esa resolución, baja la resolución
-automáticamente para que no se vea pixelado.
+automáticamente para que no se vea pixelado. Con las fotos en jpg y webp hace
+lo mismo: prueba calidades de mayor a menor y, si ninguna cabe, baja la
+resolución.
+
+Si algún archivo falla, corrige el ajuste o la carpeta de salida y pulsa
+**Convertir todo** (o **Reintentar**): los fallidos se vuelven a intentar sin
+subirlos otra vez.
 
 ## Uso por terminal (bulk / scripts)
 

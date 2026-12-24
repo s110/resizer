@@ -4,7 +4,10 @@ Verificado contra el código el 2026-11-04 (v1.0.1, commit `dd6cfa6`).
 
 Los arreglos posteriores de la rama `feat/magical-volta-aa1d22` figuran en
 cada riesgo con la marca **Arreglado** y su commit. Las referencias
-`path:line` apuntan al código ya arreglado.
+`path:line` apuntan al código de esa rama (commit `247d069`).
+
+La revisión del 2026-12-24 (rama `fix/correctness-pass`) cambió varias de estas
+máquinas. Sus arreglos llevan la fecha y nombran la función, no la línea.
 
 ## 1) Alcance y método
 
@@ -39,7 +42,7 @@ o **hipótesis** (depende de tiempos, del sistema operativo o de ffmpeg).
 | 3.1 | Tanda de conversión de la GUI | `Entry.status` + `AppState.converting` + `pollTimer` en la página | `src/server.rs`, `src/ui.html` | La página envía `GET /api/convert`; el servidor solo acepta `POST`. La GUI nunca arranca una conversión (verificado; arreglado en `7de3b60`) |
 | 3.2 | Archivo de salida en disco | Presencia del archivo, tamaño, nombre planificado | `src/jobs.rs` | Un proceso muerto deja un archivo reclamado o parcial; la re-ejecución lo cuenta como ocupado y lo deja ahí (verificado; arreglado en `0c0c94e`: el nombre final ya no queda truncado) |
 | 3.3 | Pasadas de video y passlog | Índice del bucle de pasadas + archivos `x264-pass-*` en el scratch | `src/jobs.rs`, `src/ffmpeg.rs` | `cleanup_passlog` borra por prefijo: el job 1 borra el passlog del job 10 a 19 (verificado el prefijo; efecto hipótesis; arreglado en `9bc5d77`) |
-| 3.4 | Presupuesto de peso | `max_mb: Option<f64>`, rama PNG, peldaño de la escalera | `src/jobs.rs`, `src/plan.rs` | JPG/WebP en el último peldaño y video bajo el piso de bitrate terminan en éxito por encima del presupuesto (verificado; abierto: pide una decisión de producto) |
+| 3.4 | Presupuesto de peso | `max_mb: Option<f64>`, rama PNG, peldaño de la escalera | `src/jobs.rs`, `src/plan.rs` | JPG/WebP en el último peldaño y video bajo el piso de bitrate terminan en éxito por encima del presupuesto (verificado; fotos arregladas el 2026-12-24, video abierto: pide una decisión de producto) |
 | 3.5 | Instalación de ffmpeg | `SetupState.installing` + `error` + `Ctx.tools` + archivos en `data_dir()` | `src/server.rs`, `src/install.rs`, `src/ui.html` | Con `FFMPEG_PATH` roto, toda instalación termina en error sin salida (verificado; arreglado en `2d820bb`: el error nombra la variable) |
 | 3.6 | Vista previa | Archivo `preview-{id}.*` + `state.preview` + clase `open` del modal | `src/jobs.rs`, `src/server.rs`, `src/ui.html` | Cerrar el modal durante la generación no cancela nada; el modal se reabre al llegar la respuesta (verificado; arreglado en `a98b2be`) |
 | 3.7 | Ingesta de archivos | Directorio `in-{id}` + archivo temporal + `Entry` | `src/server.rs` | Una subida rechazada deja el directorio `in-{id}` vacío (verificado; arreglado en `1975569`) |
@@ -86,13 +89,16 @@ estados y la página los deduce por polling.
 | `Ready` | `Working` | `POST /api/convert` con `converting == false` | `src/server.rs:651-655` |
 | `Working` | `Done` | callback con `Ok` | `src/server.rs:691-695` |
 | `Working` | `Error` | callback con `Err` | `src/server.rs:696-699` |
+| `Error` | `Working` | `POST /api/convert`, reintento (2026-12-24) | `api_convert` |
 | cualquiera | (borrada) | `POST /api/clear` con `converting == false` | `src/server.rs:715-722` |
 | tanda `Idle` | tanda `Running` | mismo `POST /api/convert` | `src/server.rs:651` |
 | tanda `Running` | tanda `Idle` | el hilo sale, con o sin panic (`BatchEnd`) | `src/server.rs:97-112` |
 | `Working` | `Error` | el hilo sale con la entrada aún en `Working` | `src/server.rs:102-109` |
 
-`Done` y `Error` son terminales por archivo. No hay reintento: un archivo
-con error solo sale de la lista con "vaciar". Un archivo que llega durante una
+`Done` es terminal por archivo. `Error` lo era también hasta el 2026-12-24: con
+una carpeta de salida mal escrita fallaba todo y había que vaciar la lista y
+volver a subir los archivos. Ahora "Convertir todo" toma los `Ready` y los
+`Error`. Un archivo que llega durante una
 tanda queda en `Ready` y espera a la tanda siguiente, porque el hilo solo toma
 los `Working` (`src/server.rs:666`).
 
@@ -103,6 +109,7 @@ stateDiagram-v2
     Working --> Done: resultado Ok
     Working --> Error: resultado Err
     Working --> Error: el hilo sale antes, BatchEnd
+    Error --> Working: POST convert, reintento
     Ready --> [*]: POST clear
     Done --> [*]: POST clear
     Error --> [*]: POST clear
@@ -245,8 +252,10 @@ stateDiagram-v2
 - **R2 (verificado, bajo).** Con Ctrl-C la CLI no llega a
   `src/bin/resizer-cli.rs:315`: el scratch `resizer-cli-<pid>` y sus passlogs
   quedan en el temporal del sistema. El scratch de la GUI nunca se borra; eso
-  ya figura en CONCERNS §1. Abierto: la limpieza ante Ctrl-C pide manejar
-  señales o barrer scratches viejos al arrancar.
+  ya figuraba en CONCERNS §1.
+  **Arreglado** (2026-12-24): cada scratch tiene un `.lock` bloqueado mientras
+  el proceso vive, y todo arranque borra los que nadie bloquea
+  (`src/scratch.rs`). El bloqueo cae con el proceso, muera como muera.
 - **R3 (verificado, bajo; por diseño).** Dos tandas en el mismo directorio de
   salida a la vez (CLI y GUI) ven el mismo `taken`. La segunda en reclamar un
   nombre falla con "already exists" y ese archivo termina en error, sin probar
@@ -364,8 +373,8 @@ stateDiagram-v2
 **Invariantes.**
 
 - I1. Con `max_mb`, la salida pesa como máximo `max_mb`. Se cumple para PNG
-  (devuelve error). **No se cumple** para JPG/WebP en el último peldaño ni para
-  video (R1, R2).
+  (devuelve error). Se cumple para JPG/WebP desde el
+  2026-12-24 (R1). **No se cumple** para video (R2).
 - I2. La escalera siempre termina. Se cumple: lista finita y no vacía
   (`src/jobs.rs:323`).
 - I3. Un error de ffmpeg corta la escalera. Se cumple por `?` en
@@ -379,8 +388,10 @@ stateDiagram-v2
   (`src/jobs.rs:303-310`). Son dos terminales distintos para la misma
   condición. La escalera nunca baja la resolución, a diferencia del plan de
   video. Abierto: el `*q == last` es deliberado (entregar el archivo más
-  chico posible). Pasarlo a error, o bajar la resolución, es una decisión de
-  producto.
+  chico posible).
+  **Arreglado** (2026-12-24): si ninguna calidad cabe, la foto baja de
+  resolución (`plan::shrink_to_budget`), que es lo que el README promete para
+  el límite de peso. Solo termina en error si no cabe ni a 16 px.
 - **R2 (verificado, medio).** El plan de video impone un piso de 120 kbps
   (`src/plan.rs:283`) y nadie mide el tamaño final después de codificar
   (`src/jobs.rs:248-272`). Con el preset hover (10 MB, sin audio), el
@@ -453,16 +464,12 @@ stateDiagram-v2
     [*] --> Trabajo: borra y crea download
     Trabajo --> Descargado: curl o Invoke-WebRequest ok
     Descargado --> Extraido: tar o unzip ok
-    Extraido --> FfmpegCopiado: copia ffmpeg
-    FfmpegCopiado --> AmbosCopiados: copia ffprobe
-    FfmpegCopiado --> Mixto: falta ffprobe en el paquete
-    AmbosCopiados --> Verificado: los dos responden a -version
-    AmbosCopiados --> Retirado: alguno no responde, se borran los dos
+    Extraido --> Probado: los dos responden a -version
+    Extraido --> Error: falta uno o no responde, bin no cambia
+    Probado --> Colocado: dos renombrados
     Trabajo --> Error: falla un paso
     Descargado --> Error: falla un paso
-    Verificado --> [*]
-    Retirado --> [*]
-    Mixto --> [*]
+    Colocado --> [*]
     Error --> [*]
 ```
 
@@ -472,8 +479,10 @@ stateDiagram-v2
   (`src/server.rs:404-406`).
 - I2. Un binario que no corre nunca se usa. Se cumple en el descubrimiento:
   `find_tools` exige que ffmpeg y ffprobe respondan a `-version`
-  (`src/ffmpeg.rs:34`). Por eso el estado `Mixto` y una copia truncada se
-  curan solos: el candidato propio se salta y se prueba el siguiente.
+  (`src/ffmpeg.rs:34`). Por eso una copia incompleta se
+  curan solos: el candidato propio se salta y se prueba el siguiente. Desde el
+  2026-12-24 los dos binarios se prueban en `download/` y se colocan con un
+  renombrado; antes, una descarga rota borraba también la copia que servía.
 - I3. El orden de locks es `state`, luego `setup`, luego `tools`
   (`src/server.rs:354-362`) y `setup`, luego `tools` (`src/server.rs:418-435`).
   No hay ciclo. Sólido.
@@ -579,6 +588,12 @@ stateDiagram-v2
   ejecutan dos ffmpeg con `-y` sobre el mismo archivo. El navegador puede leer
   un archivo a medio escribir. Abierto: desde `a98b2be` la página solo
   muestra la última respuesta, pero el servidor sigue lanzando los dos ffmpeg.
+  **Arreglado** (2026-12-24): cada previa escribe su archivo
+  (`preview-{id}.{n}.*`), que "vaciar" borra.
+- **R4 (verificado, alto).** Un reproductor en pausa deja su respuesta a medio
+  leer y retenía uno de los cuatro hilos del servidor. Con cuatro, `/api/state`
+  no respondía. **Arreglado** (2026-12-24): cada `GET /file/...` usa su propio
+  hilo, y acepta rangos.
 - **R3 (verificado, bajo).** Para imágenes, la previa usa la misma escalera
   que la conversión (`src/jobs.rs:380`). Una PNG fuera de presupuesto da un
   error de previa en vez de una muestra. Es coherente con 3.4.
@@ -632,7 +647,13 @@ stateDiagram-v2
   `src/server.rs:503`). Abierto: la página no sube archivos sin ffmpeg, y
   responder antes de leer el cuerpo cambia cómo `tiny_http` cierra la
   conexión. No compensa el riesgo.
-- Los fallos de probe silenciosos en modo carpeta ya figuran en CONCERNS §2.
+- **R4 (verificado, alto).** Al soltar varios archivos, la página leía el
+  segundo elemento después de un `await`, cuando el navegador ya había vaciado
+  el arrastre: solo entraba el primero. **Arreglado** (2026-12-24): se toman
+  todas las entradas antes de recorrerlas.
+- **R5 (verificado, bajo).** Los fallos de probe en modo carpeta eran
+  silenciosos. **Arreglado** (2026-12-24): la respuesta trae `unreadable` y la
+  página nombra los archivos.
 
 ### 3.8) Proceso hijo ffmpeg y parser de progreso
 
@@ -797,11 +818,12 @@ un byte, todo acceso pasa por `get()` y las sumas críticas usan
 3. **El disco como memoria de estado.** Archivo reclamado, passlog, carpeta
    `download/`, directorios `in-{id}` y previas. El código limpia bien en las
    rutas de `Result`, pero no tiene recuperación al arrancar. Lo que deja un
-   kill queda para siempre. Desde `0c0c94e` la salida usa escritura con
+   kill en la carpeta de salida queda para siempre; el scratch se barre al
+   arrancar desde el 2026-12-24. Desde `0c0c94e` la salida usa escritura con
    renombrado final, y lo que queda es un reclamo vacío y un `.part`.
-4. **Escaleras con terminal ambiguo.** La escalera de imágenes y el piso de
-   bitrate terminan en `Ok` aunque no cumplan la meta. Solo la rama PNG
-   distingue "terminé" de "cumplí".
+4. **Escaleras con terminal ambiguo.** El piso de bitrate termina en `Ok`
+   aunque no cumpla la meta. La escalera de imágenes hacía lo mismo hasta el
+   2026-12-24.
 5. **Comparación por prefijo de texto.** `cleanup_passlog` y el filtro de
    previas comparan nombres por prefijo. En las previas el punto final
    (`preview-{id}.`) cierra el prefijo. En el passlog faltaba ese separador;
@@ -819,9 +841,9 @@ un byte, todo acceso pasa por `get()` y las sumas críticas usan
 2. 3.3 R1: `cleanup_passlog` borra passlogs de otros jobs por prefijo. Puede
    hacer fallar videos sanos en tandas largas de la GUI. Arreglado en
    `9bc5d77`.
-3. 3.4 R1 y R2: salidas por encima de `max_mb` informadas como éxito
-   (último peldaño de JPG/WebP y videos de más de unos 11 minutos con hover).
-   Abierto: pide una decisión de producto.
+3. 3.4 R2: videos por encima de `max_mb` informados como éxito (más de unos
+   11 minutos con hover). Abierto: pide una decisión de producto. El caso de
+   las fotos (R1) está arreglado.
 4. 3.2 R1: salidas truncadas tras un kill; la re-ejecución las deja al lado de
    la copia buena sin avisar. Arreglado en `0c0c94e`.
 5. 3.1 R2 y 3.5 R6: un panic deja `converting` o `installing` en `true` sin

@@ -21,7 +21,7 @@ y unas URLs de descarga de ffmpeg.
 | Almacén | Rol | Acceso | Riesgo clave | Evidencia |
 |---------|-----|--------|--------------|-----------|
 | Data dir privado (`%LOCALAPPDATA%\resizer`, `~/Library/Application Support/resizer`, `$XDG_DATA_HOME/resizer`) | ffmpeg autoinstalado (`bin/`), descargas temporales, `resizer-error.log` | `src/install.rs::{data_dir, bin_dir}` | Bajo; nunca junto al ejecutable (funciona desde USB/Descargas) | `src/install.rs`, test `data_dir_is_private_and_not_next_to_the_exe` |
-| Scratch temporal (`$TMP/resizer-gui-<pid>`, `resizer-cli-<pid>`) | Uploads del navegador, previews, passlogs x264 | `src/server.rs::run`, `src/jobs.rs` | Acumulación: la GUI no borra su scratch al salir (ver CONCERNS) | `src/server.rs`, `src/jobs.rs` |
+| Scratch temporal (`$TMP/resizer-gui-<pid>`, `resizer-cli-<pid>`) | Uploads del navegador, previews, passlogs x264 | `src/server.rs::run`, `src/jobs.rs` | La GUI solo termina con un kill; el siguiente arranque barre las carpetas que nadie bloquea (`src/scratch.rs`) | `src/server.rs`, `src/jobs.rs` |
 | Carpeta de salida (`~/resizer-output` en GUI; `<carpeta>/resized` en CLI) | Resultados; nunca sobreescribe (`-web`, `-web-2`, …, asignados antes de convertir) | `jobs::plan_output_names`, `server::default_out_dir` | Bajo | `src/jobs.rs`, `src/server.rs` |
 
 ## 3) Secrets and Credentials Handling
@@ -44,7 +44,7 @@ y unas URLs de descarga de ffmpeg.
 - **Verificación post-descarga en vez de checksum**: los proveedores de builds
   no publican checksum estable para sus URLs "latest", así que
   `install::download_into` ejecuta `ffmpeg -version` y `ffprobe -version`
-  sobre lo instalado y borra los binarios si no responden (rationale
+  sobre lo descargado, y solo si responden lo coloca en su sitio (rationale
   documentado en el propio código).
 - **Instalación sin privilegios posible siempre**: la opción `download` existe
   en todos los SO; en Linux sin `pkexec` ni root, el instalador explica el
@@ -61,9 +61,8 @@ y unas URLs de descarga de ffmpeg.
 - Instalación: pasos legibles publicados en `/api/state` (`SetupState.steps`)
   y en stdout de la CLI.
 - No hay métricas ni tracing (aplicación local; no aplica).
-- Hueco de visibilidad: los fallos de probe en `api_folder` se descartan en
-  silencio (`Err(_) => continue`) — un archivo corrupto simplemente no aparece
-  en la lista.
+- Los fallos de probe en `api_folder` vuelven en `unreadable`, y la página
+  nombra esos archivos.
 
 ## 6) Evidence
 
