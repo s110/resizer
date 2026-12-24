@@ -2,6 +2,7 @@
 //! interface plus a small JSON API. Files arrive either as browser uploads
 //! (drag & drop) or as server-side folder paths (bulk mode).
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,12 +39,34 @@ struct Entry {
     /// True when `path` is a temp copy uploaded from the browser.
     uploaded: bool,
     size: u64,
+    /// (width, height) as a player shows it. `info` has the stored size,
+    /// which for a phone clip held upright is lying on its side.
+    display: (u32, u32),
     info: MediaInfo,
     status: Status,
     progress: f64,
     out_path: Option<String>,
     out_size: Option<u64>,
     error: Option<String>,
+}
+
+impl Entry {
+    fn new(id: u64, name: String, path: PathBuf, uploaded: bool, info: MediaInfo) -> Entry {
+        Entry {
+            id,
+            name,
+            size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            path,
+            uploaded,
+            display: info.display_dims(),
+            info,
+            status: Status::Ready,
+            progress: 0.0,
+            out_path: None,
+            out_size: None,
+            error: None,
+        }
+    }
 }
 
 struct AppState {
@@ -535,20 +558,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     };
     match ffmpeg::probe(&tools, &tmp) {
         Ok(info) => {
-            let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-            let entry = Entry {
-                id,
-                name: safe,
-                path: tmp,
-                uploaded: true,
-                size,
-                info,
-                status: Status::Ready,
-                progress: 0.0,
-                out_path: None,
-                out_size: None,
-                error: None,
-            };
+            let entry = Entry::new(id, safe, tmp, true, info);
             let mut st = ctx.state.lock().unwrap();
             st.entries.push(entry);
             ok_json(&serde_json::json!({ "id": id }))
@@ -579,41 +589,36 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     if found.is_empty() {
         return err_json(400, "No encontré imágenes ni videos en esa carpeta.");
     }
+    let mut listed: HashSet<PathBuf> = {
+        let st = ctx.state.lock().unwrap();
+        st.entries.iter().map(|e| e.path.clone()).collect()
+    };
+    let new: Vec<PathBuf> = found.into_iter().filter(|f| !listed.contains(f)).collect();
     let mut added = 0;
     let mut unreadable: Vec<String> = Vec::new();
-    for f in found {
-        let name = f
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("archivo")
-            .to_string();
-        let info = match ffmpeg::probe(&tools, &f) {
-            Ok(i) => i,
-            Err(_) => {
-                unreadable.push(name);
-                continue;
-            }
-        };
-        let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
-        let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+    // In batches, so a large folder shows up in the list as it is read.
+    for batch in new.chunks(32) {
+        let probed = jobs::probe_all(&tools, batch, jobs::default_jobs());
         let mut st = ctx.state.lock().unwrap();
-        if st.entries.iter().any(|e| e.path == f) {
-            continue;
+        // The same folder may have been added twice at the same time.
+        listed.extend(st.entries.iter().map(|e| e.path.clone()));
+        for (f, info) in batch.iter().zip(probed) {
+            let name = f
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archivo")
+                .to_string();
+            match info {
+                Err(_) => unreadable.push(name),
+                Ok(info) if !listed.contains(f) => {
+                    let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
+                    st.entries
+                        .push(Entry::new(id, name, f.clone(), false, info));
+                    added += 1;
+                }
+                Ok(_) => {}
+            }
         }
-        st.entries.push(Entry {
-            id,
-            name,
-            path: f,
-            uploaded: false,
-            size,
-            info,
-            status: Status::Ready,
-            progress: 0.0,
-            out_path: None,
-            out_size: None,
-            error: None,
-        });
-        added += 1;
     }
     ok_json(&serde_json::json!({ "added": added, "unreadable": unreadable }))
 }
