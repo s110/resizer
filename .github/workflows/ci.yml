@@ -84,7 +84,7 @@ jobs:
       - name: Install browser
         working-directory: tests/ui
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npx --no-install playwright install --with-deps chromium
 
       # Covers the ffmpeg setup screen, the enlarged previews, and the A/B
