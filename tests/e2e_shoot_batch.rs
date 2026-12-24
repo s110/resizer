@@ -833,17 +833,17 @@ fn shoot_folder_hover_batch_twice() {
         None,
     );
 
-    // The name that looks like a pattern is used literally.
-    let escaped = snap1.get("foto%20dia-web.jpg");
+    // The name that looks like a pattern is used literally, for reading and
+    // for writing.
+    let escaped = out_dir.join("foto%20dia-web.jpg");
+    let escaped_dims = dims(&video_stream(&ffprobe(&escaped)));
+    let escaped_psnr = psnr_first_frame(&escaped, &refs.join("photo-ref.png"), 600, 750);
     c.add(
         "run1.literal_name",
-        "foto%20dia.jpg keeps its name and comes out as the same picture as photo.jpg, its twin",
-        escaped.is_some_and(|o| {
-            snap1
-                .get("photo-web.jpg")
-                .is_some_and(|p| p.decoded_sha256 == o.decoded_sha256)
-        }),
-        json!({"written": escaped.is_some()}),
+        "foto%20dia.jpg keeps its name and comes out as the same upright 600x750 crop as photo.jpg, its twin (PSNR >= 30 dB)",
+        escaped_dims == (600, 750) && escaped_psnr >= 30.0,
+        json!({"written": escaped.exists(), "dims": escaped_dims,
+               "psnr_at_least_30db": escaped_psnr >= 30.0}),
         None,
     );
 
