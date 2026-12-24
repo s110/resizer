@@ -1,7 +1,8 @@
 /**
  * Browser tests for the parts of the interface that only exist in the page:
  * the ffmpeg setup screen, the enlarged previews, the A/B overlay
- * comparison, and the convert / clear / open-output buttons. Run by CI (see
+ * comparison, the convert / clear / open-output buttons, dropping files, and
+ * retrying a batch that failed. Run by CI (see
  * .github/workflows/ci.yml):
  *
  *   node tests/ui/ui-test.mjs <path-to-resizer-binary>
@@ -11,7 +12,7 @@
 
 import { chromium } from 'playwright-core';
 import { spawn, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -343,6 +344,72 @@ async function testConvertButtons(browser) {
   }
 }
 
+/* ---------------- test 4: dropping files, and retrying ---------------- */
+// Two loose files plus a folder dropped together, through the browser's own
+// drag machinery: a synthetic DragEvent would keep its data alive for as long
+// as the page likes, and hide a handler that reads it too late.
+async function testDropAndRetry(browser) {
+  console.log('dropping several files and retrying a failed batch');
+  const srv = await startServer({ withFfmpeg: true });
+  const mediaDir = makeMedia();
+  const photo = join(mediaDir, 'photo.jpg');
+  execFileSync('ffmpeg', [
+    '-y', '-v', 'error',
+    '-f', 'lavfi', '-i', 'testsrc2=size=900x1600:rate=1:duration=1', '-frames:v', '1', photo,
+  ]);
+  const session = join(mediaDir, 'sesion');
+  mkdirSync(session);
+  copyFileSync(photo, join(session, 'retrato.jpg'));
+  copyFileSync(photo, join(session, 'detalle.jpg'));
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+  const names = () => page.$$eval('#queue .name', (ns) => ns.map((n) => n.textContent).sort().join(','));
+  const chips = (cls) => page.locator(`#queue .chip.${cls}`).count();
+  try {
+    await page.goto(`http://127.0.0.1:${srv.port}/`, { waitUntil: 'networkidle' });
+    const box = await page.locator('#drop').boundingBox();
+    const cdp = await page.context().newCDPSession(page);
+    const data = {
+      items: [], files: [join(mediaDir, 'clip.mp4'), photo, session], dragOperationsMask: 1,
+    };
+    for (const type of ['dragEnter', 'dragOver', 'drop']) {
+      await cdp.send('Input.dispatchDragEvent', {
+        type, x: box.x + box.width / 2, y: box.y + box.height / 2, data,
+      });
+    }
+    await page.waitForFunction(() => document.querySelectorAll('#queue .row').length === 4,
+      null, { timeout: 20000 }).catch(() => {});
+    check('every dropped file and folder reaches the list',
+      await names() === 'clip.mp4,detalle.jpg,photo.jpg,retrato.jpg', await names());
+
+    // An output folder that cannot exist (its parent is a file): all fail.
+    await page.fill('#outdir', join(photo, 'salida'));
+    await page.click('#convert');
+    await page.waitForFunction(() => document.querySelectorAll('#queue .chip.error').length === 4,
+      null, { timeout: 30000 }).catch(() => {});
+    check('an impossible output folder fails every entry', await chips('error') === 4);
+
+    // Correcting the folder is enough: nothing has to be uploaded again.
+    const outDir = join(srv.home, 'salida');
+    await page.fill('#outdir', outDir);
+    const canRetry = await page.isEnabled('#convert');
+    check('a batch that failed can be retried', canRetry);
+    if (canRetry) await page.click('#convert');
+    await page.waitForFunction(() => document.querySelectorAll('#queue .chip.done').length === 4,
+      null, { timeout: 60000 }).catch(() => {});
+    check('the retry converts them all and clears the errors',
+      await chips('done') === 4 && await page.locator('#queue .errline').count() === 0,
+      `${await chips('done')} done`);
+    check('the outputs are in the corrected folder',
+      ['clip-web.mp4', 'photo-web.jpg', 'retrato-web.jpg', 'detalle-web.jpg']
+        .every((n) => existsSync(join(outDir, n))));
+  } finally {
+    await page.close();
+    srv.child.kill();
+    rmSync(srv.home, { recursive: true, force: true });
+    rmSync(mediaDir, { recursive: true, force: true });
+  }
+}
+
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || undefined,
 });
@@ -350,6 +417,7 @@ try {
   await testSetupScreen(browser);
   await testPreviewAndAB(browser);
   await testConvertButtons(browser);
+  await testDropAndRetry(browser);
 } finally {
   await browser.close();
 }

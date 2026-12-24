@@ -86,6 +86,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Reject values that no encode can honour, before anything runs.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.max_mb {
+            Some(mb) if !(mb.is_finite() && mb > 0.0) => {
+                Err("El peso máximo debe ser mayor que 0 MB.".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Defaults tuned for the kamiru.art hover cards: 4:5 crop, muted,
     /// capped to 10 MB at up to 1080x1350.
     pub fn hover() -> Self {
@@ -132,6 +142,9 @@ pub struct MediaInfo {
     /// applies itself (see `orientation_filter`); images are decoded with
     /// ffmpeg's autorotation off. Unused for videos.
     pub orientation: u8,
+    /// Videos stored with non-square pixels: the (width, height) of a pixel.
+    /// None when pixels are square.
+    pub pixel_aspect: Option<(u32, u32)>,
     pub duration_s: f64,
     pub fps: f64,
     pub has_audio: bool,
@@ -140,17 +153,21 @@ pub struct MediaInfo {
 }
 
 impl MediaInfo {
-    /// Width/height as displayed (i.e. after rotation is applied).
+    /// Width/height as displayed (i.e. with square pixels, after rotation).
     pub fn display_dims(&self) -> (u32, u32) {
         let quarter_turn = if self.is_video {
             self.rotation.rem_euclid(180) == 90
         } else {
             (5..=8).contains(&self.orientation)
         };
+        let width = match self.pixel_aspect {
+            Some((n, d)) => (self.width as f64 * n as f64 / d as f64).round() as u32,
+            None => self.width,
+        };
         if quarter_turn {
-            (self.height, self.width)
+            (self.height, width)
         } else {
-            (self.width, self.height)
+            (width, self.height)
         }
     }
 }
@@ -178,6 +195,9 @@ pub struct EncodePlan {
     pub rate: RateControl,
     /// AAC audio bitrate in kbit/s; None = strip audio (or no audio track).
     pub audio_kbps: Option<u32>,
+    /// Display size to stretch non-square pixels to before the crop, which is
+    /// measured in display pixels. None when there is nothing to stretch.
+    pub unsqueeze: Option<(u32, u32)>,
     /// Filter that turns a stored image upright, applied before the crop.
     pub orient: Option<&'static str>,
 }
@@ -272,7 +292,7 @@ pub fn plan_video(info: &MediaInfo, s: &Settings) -> EncodePlan {
     let keep_audio = info.has_audio && !s.strip_audio;
     let rate = match s.max_mb {
         Some(mb) if info.duration_s > 0.05 => {
-            let budget_bits = mb.max(0.1) * 1024.0 * 1024.0 * 8.0 * CONTAINER_MARGIN;
+            let budget_bits = mb * 1024.0 * 1024.0 * 8.0 * CONTAINER_MARGIN;
             let audio_bits = if keep_audio {
                 AUDIO_KBPS as f64 * 1000.0 * info.duration_s
             } else {
@@ -316,6 +336,8 @@ pub fn plan_video(info: &MediaInfo, s: &Settings) -> EncodePlan {
         fps,
         rate,
         audio_kbps: keep_audio.then_some(AUDIO_KBPS),
+        // Without a crop the final scale already lands on the display ratio.
+        unsqueeze: info.pixel_aspect.and(crop).map(|_| (dw, dh)),
         orient: if info.is_video {
             None
         } else {
@@ -330,6 +352,9 @@ pub fn filter_chain(plan: &EncodePlan) -> String {
     let mut parts = Vec::new();
     if let Some(orient) = plan.orient {
         parts.push(orient.to_string());
+    }
+    if let Some((w, h)) = plan.unsqueeze {
+        parts.push(format!("scale={w}:{h}"));
     }
     if let Some((cw, ch)) = plan.crop {
         parts.push(format!("crop={cw}:{ch}"));
@@ -350,6 +375,25 @@ pub fn image_quality_ladder(format: ImageFormat) -> Vec<u32> {
     }
 }
 
+/// The same image plan at a smaller resolution, chosen so that a file that
+/// came out at `size` bytes lands under `budget`. None when the frame is
+/// already as small as it is worth making.
+pub fn shrink_to_budget(plan: &EncodePlan, size: u64, budget: u64) -> Option<EncodePlan> {
+    const MIN_SIDE: u32 = 16;
+    if plan.out_w.max(plan.out_h) <= MIN_SIDE {
+        return None;
+    }
+    // Bytes grow roughly with the pixel count. Aim a little low, and always
+    // make real progress: small files do not shrink as fast as their area.
+    let factor = ((budget as f64 / size as f64).sqrt() * 0.97).clamp(0.1, 0.9);
+    let shrink = |n: u32| even((n as f64 * factor) as u32);
+    Some(EncodePlan {
+        out_w: shrink(plan.out_w),
+        out_h: shrink(plan.out_h),
+        ..plan.clone()
+    })
+}
+
 /// Map a 1..=100 UI quality slider to the mjpeg -q:v scale (2 best .. 31 worst).
 pub fn jpeg_q_from_percent(q: u8) -> u32 {
     let q = q.clamp(1, 100) as f64;
@@ -366,6 +410,7 @@ mod tests {
             height: h,
             rotation: 0,
             orientation: 1,
+            pixel_aspect: None,
             duration_s: dur,
             fps: 30.0,
             has_audio: true,

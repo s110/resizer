@@ -504,27 +504,20 @@ fn download_into(dest: PathBuf, on_step: &mut impl FnMut(&str)) -> Result<PathBu
         }
     }
 
-    on_step("Colocando ffmpeg en su sitio…");
-    let mut installed: Vec<PathBuf> = Vec::new();
+    // The archives are fetched over HTTPS from the builds ffmpeg.org links,
+    // and they publish no stable checksum for their rolling "latest" URLs —
+    // so verify what was actually unpacked: both binaries must run and report
+    // a version. A truncated or wrong-architecture download fails here rather
+    // than at the user's first conversion, and before it touches a copy that
+    // was already working.
+    on_step("Comprobando la descarga…");
+    let mut unpacked: Vec<(PathBuf, PathBuf)> = Vec::new();
     for base in ["ffmpeg", "ffprobe"] {
         let name = exe_name(base);
         let src = find_file(&work, &name, 4)
             .ok_or_else(|| format!("el paquete descargado no traía {name}"))?;
-        let target = dest.join(&name);
-        std::fs::copy(&src, &target).map_err(|e| format!("no pude copiar {name}: {e}"))?;
-        make_executable(&target)?;
-        installed.push(target);
-    }
-    let _ = std::fs::remove_dir_all(&work);
-
-    // The archives are fetched over HTTPS from the builds ffmpeg.org links,
-    // and they publish no stable checksum for their rolling "latest" URLs —
-    // so verify what actually landed on disk: both binaries must run and
-    // report a version. A truncated or wrong-architecture download fails here
-    // rather than at the user's first conversion.
-    on_step("Comprobando la instalación…");
-    for bin in &installed {
-        let ok = Command::new(bin)
+        make_executable(&src)?;
+        let ok = Command::new(&src)
             .arg("-version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -534,16 +527,22 @@ fn download_into(dest: PathBuf, on_step: &mut impl FnMut(&str)) -> Result<PathBu
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            for b in &installed {
-                let _ = std::fs::remove_file(b);
-            }
             return Err(format!(
-                "lo descargado no funciona en este equipo ({} no responde). \
-                 Prueba con el gestor de paquetes de tu sistema.",
-                bin.file_name().unwrap_or_default().to_string_lossy()
+                "lo descargado no funciona en este equipo ({name} no responde). \
+                 Prueba con el gestor de paquetes de tu sistema."
             ));
         }
+        unpacked.push((src, dest.join(&name)));
     }
+
+    // Both folders live under data_dir(), so this is a rename and never
+    // leaves half a binary behind.
+    on_step("Colocando ffmpeg en su sitio…");
+    for (src, target) in &unpacked {
+        std::fs::rename(src, target)
+            .map_err(|e| format!("no pude colocar {}: {e}", target.display()))?;
+    }
+    let _ = std::fs::remove_dir_all(&work);
     Ok(dest)
 }
 

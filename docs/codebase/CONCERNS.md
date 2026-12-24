@@ -10,15 +10,13 @@ README está al día con el código (se verificó afirmación por afirmación).
 |-----------|--------|-----------|---------|-----------------|
 | Media | Sin cancelación: una conversión en curso no se puede abortar desde la GUI ni la CLI (solo matar el proceso) | `src/server.rs::api_convert` (`converting: bool`, sin endpoint de cancelar) | Lotes grandes equivocados obligan a esperar o matar la app; los ffmpeg hijos quedan corriendo si se mata mal | Endpoint `/api/cancel` que mate los hijos y drene la cola |
 | Media | Sin timeout en procesos hijos: un ffmpeg colgado bloquea su worker para siempre | `src/ffmpeg.rs::{run_with_progress, run_quiet}` (esperas sin límite) | Un archivo patológico congela parte del lote sin mensaje | Timeout configurable o watchdog sobre la falta de progreso |
-| Baja | El scratch de la GUI (`$TMP/resizer-gui-<pid>`) nunca se borra al salir: uploads solo se limpian con "clear", previews se acumulan | `src/server.rs::run` (crea), `api_clear` (única limpieza); la CLI sí borra el suyo (`src/bin/resizer-cli.rs`) | Disco temporal creciendo entre sesiones largas; el SO suele limpiarlo eventualmente | Borrar el scratch en un hook de salida y/o barrer `resizer-gui-*` viejos al arrancar |
-| Baja | `heic` está aceptado como entrada, pero muchos builds de ffmpeg (incl. algunos "essentials") no decodifican HEIC | `src/jobs.rs::IMAGE_EXTS` | El probe falla y el archivo se descarta (GUI: en silencio en modo carpeta) | [TODO] verificar con los builds que instala `download`; si no, avisar en la UI |
+| Media | Las fotos HEIC del iPhone (mosaico de tiles) se rechazan. ffprobe da el tamaño de un tile y ffmpeg no aplica `-vf` a la foto unida; además no informa la rotación del conjunto | `src/ffmpeg.rs::parse_probe` (`HEIC_TILES`); reproducido con ffmpeg 8.1.2 y una foto hecha con `sips` | Hay que exportarlas a jpg antes | Decodificarlas primero a PNG con `ffmpeg -i foto.heic` sin filtros (ffmpeg 8 une los tiles y las endereza) y seguir con ese archivo |
 
 ## 2) Technical Debt
 
 | Ítem | Por qué existe | Dónde | Riesgo si se ignora | Arreglo sugerido |
 |------|----------------|-------|---------------------|------------------|
 | Errores como `String` en todas las capas | Simplicidad; los mensajes ya van redactados para el usuario | todos los módulos | Difícil distinguir clases de error programáticamente (p. ej. reintentar solo descargas) | Solo si crece: enum de error con `Display` |
-| Fallos de probe silenciosos en modo carpeta | Un archivo corrupto no debe frenar el lote | `src/server.rs::api_folder` (`Err(_) => continue`) | La usuaria no sabe por qué un archivo no aparece | Acumular y mostrar "N archivos no se pudieron leer" |
 | Playwright pineado a 1.62.1 con nota de drift | El Chromium de `@latest` se desalinea del `playwright-core` pineado | `tests/ui/package.json`, comentario en `ci.yml` | Bit-rot del pin con el tiempo | Bump periódico deliberado de ambos paquetes a la vez |
 | Estimación de peso de previews CRF extrapola 2.5 s | Mantener la preview rápida | `src/jobs.rs::make_preview` | Estimaciones imprecisas en clips heterogéneos (solo cosmético) | Etiquetarla como "≈" en la UI (ya se muestra como estimado) |
 
@@ -65,9 +63,8 @@ fragilidad real.
    `x86_64-apple-darwin` (o universal) al workflow de release?
 2. [ASK USER] ¿Interesa firmar/notarizar los binarios de macOS y Windows para
    evitar los avisos de Gatekeeper/SmartScreen al descargarlos de Releases?
-3. [ASK USER] ¿Se espera soporte real de HEIC (fotos de iPhone)? Depende del
-   build de ffmpeg instalado; habría que verificarlo y, si falta, avisar en la
-   UI o documentar la limitación.
+3. [ASK USER] ¿Se espera soporte real de HEIC (fotos de iPhone)? Hoy se
+   rechazan con un aviso; el camino para soportarlas está en §1.
 4. [ASK USER] ¿Añadir cancelación de conversiones en curso a la GUI, o el
    flujo actual (esperar/cerrar) es suficiente para el uso real?
 5. [ASK USER] La UI está fija en español por diseño (kamiru.art). ¿Correcto

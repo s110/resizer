@@ -2,7 +2,7 @@
 //! interface plus a small JSON API. Files arrive either as browser uploads
 //! (drag & drop) or as server-side folder paths (bulk mode).
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::ffmpeg::{self, Tools};
 use crate::plan::{MediaInfo, Settings};
+use crate::scratch::Scratch;
 use crate::{install, jobs, NoWindow};
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -59,7 +60,7 @@ struct Ctx {
     /// Progress log of an in-flight ffmpeg installation.
     setup: Mutex<SetupState>,
     state: Mutex<AppState>,
-    scratch: PathBuf,
+    scratch: Scratch,
     next_id: AtomicU64,
     /// Per-run secret embedded in the served page; state-changing requests
     /// must echo it back, which blocks blind cross-site POSTs from web pages.
@@ -144,13 +145,16 @@ fn err_json(status: u32, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     json_response(status, serde_json::json!({ "error": msg }).to_string())
 }
 
-/// Default output directory: `<home>/resizer-output`.
-pub fn default_out_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join("resizer-output")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Default output directory: `<home>/resizer-output`.
+pub fn default_out_dir() -> PathBuf {
+    home_dir().join("resizer-output")
 }
 
 /// Print a line, tolerating a closed or absent stdout (see `run`).
@@ -210,8 +214,7 @@ fn content_type_for(path: &Path) -> &'static str {
 /// Run the GUI server; blocks forever. Prints the URL and opens the browser.
 /// `tools` may be None: the interface then shows the ffmpeg setup screen.
 pub fn run(tools: Option<Tools>, port: u16, no_browser: bool) -> Result<(), String> {
-    let scratch = std::env::temp_dir().join(format!("resizer-gui-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| format!("scratch dir: {e}"))?;
+    let scratch = Scratch::create("gui")?;
 
     let server = Server::http(("127.0.0.1", port))
         .map_err(|e| format!("could not bind 127.0.0.1:{port}: {e}"))?;
@@ -326,7 +329,13 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
             ok_json(&serde_json::json!({ "ok": true }))
         }
         (Method::Get, p) if p.starts_with("/file/") => {
-            let _ = serve_file(req, ctx, p);
+            // A paused player leaves its response half read for as long as it
+            // stays open. On a thread of its own, it does not take one of the
+            // few that answer everything else.
+            let (ctx, p) = (Arc::clone(ctx), p.to_string());
+            std::thread::spawn(move || {
+                let _ = serve_file(req, &ctx, &p);
+            });
             return;
         }
         _ => err_json(404, "not found"),
@@ -341,6 +350,22 @@ fn read_json_body(req: &mut Request) -> Result<serde_json::Value, String> {
         .read_to_end(&mut buf)
         .map_err(|e| format!("read body: {e}"))?;
     serde_json::from_slice(&buf).map_err(|e| format!("bad json: {e}"))
+}
+
+/// A path as people type or paste it: Windows' "Copy as path" adds quotes,
+/// and `~` is only expanded by a shell, which this never goes through.
+fn typed_path(text: &str) -> PathBuf {
+    let t = text.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(t);
+    match t.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home_dir().join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(t),
+    }
 }
 
 /// Snapshot of the ffmpeg tools, or None when it still isn't installed.
@@ -463,7 +488,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
     // Per-id directory so the temp copy keeps its original filename — output
     // names are derived from it ("clip.mp4" -> "clip-web.mp4").
-    let tmp_dir = ctx.scratch.join(format!("in-{id}"));
+    let tmp_dir = ctx.scratch.path().join(format!("in-{id}"));
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         return err_json(500, &format!("temp dir: {e}"));
     }
@@ -535,7 +560,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     let Some(tools) = tools_of(ctx) else {
         return err_json(503, NEED_FFMPEG);
     };
-    let dir = PathBuf::from(body["path"].as_str().unwrap_or(""));
+    let dir = typed_path(body["path"].as_str().unwrap_or(""));
     let recursive = body["recursive"].as_bool().unwrap_or(false);
     if !dir.is_dir() {
         return err_json(
@@ -550,10 +575,19 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
         return err_json(400, "No encontré imágenes ni videos en esa carpeta.");
     }
     let mut added = 0;
+    let mut unreadable: Vec<String> = Vec::new();
     for f in found {
+        let name = f
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archivo")
+            .to_string();
         let info = match ffmpeg::probe(&tools, &f) {
             Ok(i) => i,
-            Err(_) => continue,
+            Err(_) => {
+                unreadable.push(name);
+                continue;
+            }
         };
         let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
         let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
@@ -563,11 +597,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
         }
         st.entries.push(Entry {
             id,
-            name: f
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archivo")
-                .to_string(),
+            name,
             path: f,
             uploaded: false,
             size,
@@ -580,7 +610,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
         });
         added += 1;
     }
-    ok_json(&serde_json::json!({ "added": added }))
+    ok_json(&serde_json::json!({ "added": added, "unreadable": unreadable }))
 }
 
 fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -591,13 +621,16 @@ fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<V
     let mut st = ctx.state.lock().unwrap();
     if let Some(s) = body.get("settings") {
         match serde_json::from_value::<Settings>(s.clone()) {
-            Ok(parsed) => st.settings = parsed,
+            Ok(parsed) => match parsed.validate() {
+                Ok(()) => st.settings = parsed,
+                Err(e) => return err_json(400, &e),
+            },
             Err(e) => return err_json(400, &format!("bad settings: {e}")),
         }
     }
     if let Some(dir) = body["out_dir"].as_str() {
         if !dir.trim().is_empty() {
-            st.out_dir = PathBuf::from(dir.trim());
+            st.out_dir = typed_path(dir);
         }
     }
     if let Some(j) = body["jobs"].as_u64() {
@@ -622,16 +655,16 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
         };
         (e.path.clone(), e.info.clone(), st.settings.clone())
     };
-    match jobs::make_preview(&tools, &path, &info, &settings, &ctx.scratch, id) {
-        Ok((out, est)) => {
-            let plan = crate::plan::plan_video(&info, &settings);
-            ok_json(&serde_json::json!({
-                "url": format!("/file/{}/preview/{}", id, out.file_name().unwrap().to_string_lossy()),
-                "est_bytes": est,
-                "width": plan.out_w,
-                "height": plan.out_h,
-            }))
-        }
+    match jobs::make_preview(&tools, &path, &info, &settings, ctx.scratch.path(), id) {
+        Ok(p) => ok_json(&serde_json::json!({
+            "url": format!(
+                "/file/{id}/preview/{}",
+                p.path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "est_bytes": p.est_bytes,
+            "width": p.width,
+            "height": p.height,
+        })),
         Err(e) => err_json(500, &e),
     }
 }
@@ -645,13 +678,17 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
         if st.converting {
             return err_json(409, "Ya hay una conversión en curso.");
         }
-        if !st.entries.iter().any(|e| e.status == Status::Ready) {
+        // A failed entry is pending again: most failures are about the
+        // settings or the output folder, which the user has just corrected.
+        let pending = |e: &Entry| matches!(e.status, Status::Ready | Status::Error);
+        if !st.entries.iter().any(pending) {
             return err_json(400, "No hay archivos pendientes.");
         }
         st.converting = true;
-        for e in st.entries.iter_mut().filter(|e| e.status == Status::Ready) {
+        for e in st.entries.iter_mut().filter(|e| pending(e)) {
             e.status = Status::Working;
             e.progress = 0.0;
+            e.error = None;
         }
     }
 
@@ -679,7 +716,7 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
             inputs,
             &out_dir,
             &settings,
-            &ctx2.scratch,
+            ctx2.scratch.path(),
             njobs,
             |idx, frac, done| {
                 let mut st = ctx2.state.lock().unwrap();
@@ -712,6 +749,7 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
     if st.converting {
         return err_json(409, "Espera a que termine la conversión.");
     }
+    remove_previews(ctx.scratch.path());
     for e in st.entries.drain(..) {
         if e.uploaded {
             // Uploads live in their own per-id scratch directory.
@@ -721,6 +759,46 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
         }
     }
     ok_json(&serde_json::json!({ "ok": true }))
+}
+
+fn remove_previews(scratch: &Path) {
+    for f in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with("preview-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+/// The byte range a player asks for, as (first, last) inclusive. `None` means
+/// "send the whole file", which is also the right answer to a malformed or
+/// multi-part header; `Some(None)` is a range outside the file.
+fn requested_range(req: &Request, len: u64) -> Option<Option<(u64, u64)>> {
+    let header = req.headers().iter().find(|h| h.field.equiv("Range"))?;
+    let (first, last) = header
+        .value
+        .as_str()
+        .strip_prefix("bytes=")?
+        .split_once('-')?;
+    let range = if first.is_empty() {
+        let n: u64 = last.parse().ok()?;
+        (len.saturating_sub(n), len.checked_sub(1).filter(|_| n > 0))
+    } else {
+        let last = match last {
+            "" => u64::MAX,
+            n => n.parse().ok()?,
+        };
+        let first: u64 = first.parse().ok()?;
+        if last < first {
+            return None;
+        }
+        (first, len.checked_sub(1).map(|end| end.min(last)))
+    };
+    Some(
+        range
+            .1
+            .filter(|end| range.0 <= *end)
+            .map(|end| (range.0, end)),
+    )
 }
 
 /// GET /file/{id}/original  |  /file/{id}/preview/{name}
@@ -743,7 +821,7 @@ fn serve_file(req: Request, ctx: &Arc<Ctx>, path: &str) -> Result<(), std::io::E
             let name = parts.get(3).copied().unwrap_or("");
             let expected_prefix = format!("preview-{id}.");
             if name.starts_with(&expected_prefix) && !name.contains("..") {
-                Some(ctx.scratch.join(name))
+                Some(ctx.scratch.path().join(name))
             } else {
                 None
             }
@@ -753,12 +831,35 @@ fn serve_file(req: Request, ctx: &Arc<Ctx>, path: &str) -> Result<(), std::io::E
 
     match file_path.filter(|p| p.is_file()) {
         Some(p) => {
-            let f = std::fs::File::open(&p)?;
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut f = std::fs::File::open(&p)?;
+            let len = f.metadata()?.len();
+            let header = |k: &str, v: String| Header::from_bytes(k, v).unwrap();
+            let mut headers = vec![
+                header("Content-Type", content_type_for(&p).into()),
+                header("Accept-Ranges", "bytes".into()),
+            ];
+            // Safari plays no video from a server that ignores ranges, and no
+            // browser can seek in one.
+            let (status, first, count) = match requested_range(&req, len) {
+                None => (200, 0, len),
+                Some(Some((first, last))) => {
+                    headers.push(header(
+                        "Content-Range",
+                        format!("bytes {first}-{last}/{len}"),
+                    ));
+                    (206, first, last - first + 1)
+                }
+                Some(None) => {
+                    headers.push(header("Content-Range", format!("bytes */{len}")));
+                    (416, 0, 0)
+                }
+            };
+            f.seek(SeekFrom::Start(first))?;
+            let body = f.take(count);
             req.respond(
-                Response::from_file(f)
-                    .with_header(Header::from_bytes("Content-Type", content_type_for(&p)).unwrap())
-                    .with_header(Header::from_bytes("Content-Length", len.to_string()).unwrap()),
+                // Chunked transfer would hide the length from the player.
+                Response::new(status.into(), headers, body, Some(count as usize), None)
+                    .with_chunked_threshold(usize::MAX),
             )
         }
         None => req.respond(Response::from_string("not found").with_status_code(404)),

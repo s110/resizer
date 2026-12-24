@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use clap::{Parser, Subcommand};
 
 use resizer::plan::{ImageFormat, Settings};
+use resizer::scratch::Scratch;
 use resizer::{ffmpeg, install, jobs, server};
 
 #[derive(Parser)]
@@ -46,13 +47,13 @@ enum Cmd {
         #[arg(short, long, default_value = "original")]
         preset: String,
         /// Auto-tune: maximum output size in MB (two-pass for videos).
-        #[arg(long)]
+        #[arg(long, value_parser = positive_mb)]
         max_mb: Option<f64>,
         /// Maximum output width in pixels.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
         max_width: Option<u32>,
         /// Maximum output height in pixels.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
         max_height: Option<u32>,
         /// x264 CRF quality, 0-51 (used when --max-mb is not set).
         #[arg(long, value_parser = clap::value_parser!(u8).range(0..=51))]
@@ -93,6 +94,13 @@ enum Cmd {
         #[arg(long)]
         method: Option<String>,
     },
+}
+
+fn positive_mb(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|mb| mb.is_finite() && *mb > 0.0)
+        .ok_or_else(|| "must be a number greater than 0".into())
 }
 
 fn main() {
@@ -245,13 +253,19 @@ fn run_convert(
         base.join("resized")
     });
 
+    // A mistyped name must not pass for a success just because the other
+    // inputs converted.
+    let missing: Vec<&PathBuf> = inputs.iter().filter(|p| !p.exists()).collect();
+    for p in &missing {
+        eprintln!("not found: {}", p.display());
+    }
+
     let files = jobs::collect_inputs(&inputs, recursive, Some(&out_dir));
     if files.is_empty() {
         return Err("no images or videos found in the given inputs".into());
     }
     let njobs = njobs.unwrap_or_else(jobs::default_jobs);
-    let scratch = std::env::temp_dir().join(format!("resizer-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| format!("scratch dir: {e}"))?;
+    let scratch = Scratch::create("cli")?;
 
     println!(
         "converting {} file(s) -> {}  ({} at a time)",
@@ -276,7 +290,7 @@ fn run_convert(
         files.clone(),
         &out_dir,
         &settings,
-        &scratch,
+        scratch.path(),
         njobs,
         |idx, frac, done| {
             if let Some(item) = done {
@@ -312,13 +326,14 @@ fn run_convert(
         },
     );
 
-    let _ = std::fs::remove_dir_all(&scratch);
-
     let ok = results.iter().filter(|r| r.result.is_ok()).count();
     let failed = results.len() - ok;
     println!("finished: {ok} ok, {failed} failed");
     if failed > 0 {
         return Err(format!("{failed} file(s) failed"));
+    }
+    if !missing.is_empty() {
+        return Err(format!("{} input(s) not found", missing.len()));
     }
     Ok(())
 }

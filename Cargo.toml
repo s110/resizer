@@ -2,6 +2,7 @@
 name = "resizer"
 version = "1.0.1"
 edition = "2021"
+rust-version = "1.89"
 description = "Friendly ffmpeg wrapper to resize and compress images/videos for kamiru.art (hover previews and media grids)"
 license = "MIT"
 repository = "https://github.com/s110/resizer"

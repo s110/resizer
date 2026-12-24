@@ -8,8 +8,11 @@
 //! rotation flag, phone photos stored with each of the eight EXIF
 //! orientations (JPEG, plus one PNG eXIf), a 16-bit PNG with transparency, an
 //! animated GIF with odd dimensions, an extreme panorama, a heavy photo in a
-//! subfolder, a corrupt file in the middle, plus a text file and a hidden
-//! file that must be ignored. The same command is then re-run on the same
+//! subfolder, camcorder footage with non-square pixels, a screen recording
+//! without a duration in its header, a photo whose name looks like an ffmpeg
+//! sequence pattern, a corrupt file in the middle, plus a text file and a
+//! hidden file that must be ignored and (except on Windows) a link back to
+//! the folder itself. The same command is then re-run on the same
 //! output folder.
 //!
 //! Every check is judged against independent references (ffprobe, decoded
@@ -30,7 +33,7 @@ use sha2::{Digest, Sha256};
 const BUDGET_MB: &str = "0.5";
 const BUDGET_BYTES: u64 = 512 * 1024;
 /// Media files in the scenario (notes.txt and .hidden.jpg are not counted).
-const MEDIA_INPUTS: usize = 18;
+const MEDIA_INPUTS: usize = 21;
 
 /// Upright 600x800 photos stored transformed, tagged with the EXIF
 /// orientation that turns them upright again: (file, orientation, the ffmpeg
@@ -427,6 +430,34 @@ fn build_inputs(shoot: &Path, refs: &Path) {
         "-frames:v", "1", "-q:v", "2", p(&s("extra/detail.jpg")),
     ]);
 
+    // AVCHD camcorder clip: 1280x720 on screen, stored as 960x720 with 4:3
+    // pixels. Reference: the centred 4:5 crop of what the viewer sees.
+    let on_screen = "testsrc2=size=1280x720:rate=30:duration=2";
+    ffmpeg(&[
+        "-f", "lavfi", "-i", on_screen, "-vf", "scale=960:720,setsar=4/3",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", p(&s("camcorder.mts")),
+    ]);
+    ffmpeg(&[
+        "-f", "lavfi", "-i", on_screen, "-frames:v", "1", "-vf", "crop=576:720",
+        p(&r("camcorder-ref.png")),
+    ]);
+
+    // Screen recording streamed to disk: its header declares no duration.
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=size=400x500:rate=30:duration=2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-fflags", "+bitexact",
+        "-live", "1", p(&s("recording.mkv")),
+    ]);
+    let declared = ffprobe(&s("recording.mkv"))["format"]["duration"].clone();
+    assert!(declared.is_null(), "recording.mkv declares a duration: {declared}");
+
+    // A downloaded photo whose name still has its URL escapes: "%20d" is also
+    // how ffmpeg spells a frame number.
+    std::fs::copy(s("photo.jpg"), s("foto%20dia.jpg")).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(shoot, s("extra/back")).unwrap();
+
     // A corrupt "video" in the middle of the batch, and files to ignore.
     std::fs::write(s("broken.mp4"), garbage(64 * 1024)).unwrap();
     std::fs::write(s("notes.txt"), "client notes, not media").unwrap();
@@ -581,12 +612,15 @@ fn shoot_folder_hover_batch_twice() {
         "IMG_0001.mp4",
         "anim.gif",
         "broken.mp4",
+        "camcorder.mts",
         "extra/detail.jpg",
         "extra/img_0001.mov",
+        "foto%20dia.jpg",
         "logo.png",
         "pano.jpg",
         "phone.mp4",
         "photo.jpg",
+        "recording.mkv",
         "notes.txt",
         ".hidden.jpg",
     ]
@@ -624,7 +658,7 @@ fn shoot_folder_hover_batch_twice() {
     );
     c.add(
         "run1.summary",
-        "18 media files picked up (subfolders included, .txt and hidden file ignored); 17 ok, 1 failed",
+        "21 media files picked up once each (subfolders included, .txt and hidden file ignored, a link back to the folder itself not followed); 20 ok, 1 failed",
         run1.summary() == expected_summary,
         json!({"expected": expected_summary, "actual": run1.summary()}),
         None,
@@ -777,6 +811,41 @@ fn shoot_folder_hover_batch_twice() {
         None,
     );
 
+    // Camcorder clip: cropped in the shape the viewer sees, not squashed.
+    let cam = out_dir.join("camcorder-web.mp4");
+    let cam_dims = dims(&video_stream(&ffprobe(&cam)));
+    let cam_psnr = psnr_first_frame(&cam, &refs.join("camcorder-ref.png"), 576, 720);
+    c.add(
+        "run1.anamorphic",
+        "960x720 footage with 4:3 pixels (1280x720 on screen) becomes the 576x720 centre crop of the screen picture (PSNR >= 25 dB vs reference; it went through a 960-wide copy)",
+        cam_dims == (576, 720) && cam_psnr >= 25.0,
+        json!({"dims": cam_dims, "psnr_at_least_25db": cam_psnr >= 25.0}),
+        None,
+    );
+
+    // Recording without a declared duration: still a video, with every frame.
+    let rec = video_stream(&ffprobe(&out_dir.join("recording-web.mp4")));
+    c.add(
+        "run1.no_duration",
+        "a recording whose header has no duration becomes an mp4 with all its 60 frames, not a photo of the first one",
+        rec["codec_name"] == "h264" && rec["nb_frames"] == "60",
+        json!({"codec": rec["codec_name"], "frames": rec["nb_frames"]}),
+        None,
+    );
+
+    // The name that looks like a pattern is used literally, for reading and
+    // for writing. Judged by its bytes: before 8.1, the ffprobe of this test
+    // cannot open such a name either.
+    let escaped = snap1.get("foto%20dia-web.jpg");
+    let twin = snap1.get("photo-web.jpg");
+    c.add(
+        "run1.literal_name",
+        "foto%20dia.jpg keeps its name and comes out as the same file as photo.jpg, its twin",
+        escaped.is_some_and(|e| twin.is_some_and(|t| t.sha256 == e.sha256)),
+        json!({"written": escaped.is_some()}),
+        None,
+    );
+
     // Heavy photo from the subfolder: full hover resolution, ladder hit budget.
     let detail = out_dir.join("detail-web.jpg");
     let detail_dims = dims(&video_stream(&ffprobe(&detail)));
@@ -802,7 +871,7 @@ fn shoot_folder_hover_batch_twice() {
 
     c.add(
         "run2.no_reingest",
-        "re-run with --recursive picks up the same 18 inputs (resized/ is not re-ingested)",
+        "re-run with --recursive picks up the same 21 inputs (resized/ is not re-ingested)",
         run2.exit_code == 1 && run2.summary() == expected_summary,
         json!({"exit_code": run2.exit_code, "expected": expected_summary, "actual": run2.summary()}),
         None,
