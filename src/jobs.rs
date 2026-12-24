@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use crate::ffmpeg::{self, Tools};
 use crate::plan::{self, EncodePlan, ImageFormat, MediaInfo, RateControl, Settings};
@@ -178,18 +178,19 @@ fn claim_output(path: &Path) -> Result<(), String> {
         })
 }
 
-static PASSLOG_SEQ: AtomicU64 = AtomicU64::new(0);
+static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Unique passlog prefix so parallel two-pass jobs never collide.
-fn passlog_prefix(scratch: &Path) -> PathBuf {
-    let n = PASSLOG_SEQ.fetch_add(1, Ordering::Relaxed);
-    scratch.join(format!("x264-pass-{}-{n}", std::process::id()))
+/// Unique prefix for one job's working files (x264 pass logs, photos at
+/// several qualities), so parallel jobs never collide.
+fn work_prefix(scratch: &Path) -> PathBuf {
+    let n = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+    scratch.join(format!("work-{}-{n}", std::process::id()))
 }
 
-fn cleanup_passlog(prefix: &Path) {
+fn cleanup_work(prefix: &Path) {
     // x264 writes "<prefix>-0.log" and "<prefix>-0.log.mbtree". Match up to
-    // the dash: prefix "x264-pass-<pid>-1" alone would also match the live
-    // files of jobs 10 to 19 and 100 onward.
+    // the dash: prefix "work-<pid>-1" alone would also match the live files
+    // of jobs 10 to 19 and 100 onward.
     if let (Some(dir), Some(name)) = (prefix.parent(), prefix.file_name().and_then(|n| n.to_str()))
     {
         let own = format!("{name}-");
@@ -242,7 +243,7 @@ pub fn convert_file(
             &mut on_progress,
         )
     } else {
-        convert_image(tools, input, &partial, &info, settings).map(|_| on_progress(1.0))
+        convert_image(tools, input, &partial, &info, settings, scratch).map(|_| on_progress(1.0))
     };
     let out_bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
     let result = result
@@ -273,7 +274,7 @@ fn convert_video(
     on_progress: &mut impl FnMut(f64),
 ) -> Result<(), String> {
     let plan = plan::plan_video(info, settings);
-    let passlog = passlog_prefix(scratch);
+    let passlog = work_prefix(scratch);
     let cmds = ffmpeg::video_commands(input, output, &plan, &settings.x264_preset, &passlog, None);
     let passes = cmds.len() as f64;
     let result = (|| {
@@ -285,7 +286,7 @@ fn convert_video(
         }
         Ok(())
     })();
-    cleanup_passlog(&passlog);
+    cleanup_work(&passlog);
     result
 }
 
@@ -297,6 +298,7 @@ fn convert_image(
     output: &Path,
     info: &MediaInfo,
     settings: &Settings,
+    scratch: &Path,
 ) -> Result<EncodePlan, String> {
     let mut plan = plan::plan_video(info, settings);
     let is_webp = output
@@ -313,7 +315,7 @@ fn convert_image(
         .unwrap_or(false);
 
     let encode = |plan: &EncodePlan, q: u32| -> Result<u64, String> {
-        let args = ffmpeg::image_command(input, output, plan, q, is_webp);
+        let args = ffmpeg::image_command(input, &[(q, output)], plan, is_webp);
         ffmpeg::run_quiet(tools, &args)?;
         // A missing file is reported as such by the caller (size 0).
         Ok(std::fs::metadata(output).map(|m| m.len()).unwrap_or(0))
@@ -344,18 +346,30 @@ fn convert_image(
                 ImageFormat::Jpg
             };
             let ladder = plan::image_quality_ladder(format);
-            let mut sizes = Vec::with_capacity(ladder.len());
-            for q in &ladder {
-                sizes.push(encode(&plan, *q)?);
-                if sizes.last().is_some_and(|size| *size <= budget) {
-                    return Ok(plan);
-                }
+            if encode(&plan, ladder[0])? <= budget {
+                return Ok(plan);
+            }
+            let work = work_prefix(scratch);
+            let sizes = lower_quality(
+                tools,
+                input,
+                output,
+                &plan,
+                &ladder[1..],
+                is_webp,
+                budget,
+                &work,
+            );
+            cleanup_work(&work);
+            let sizes = sizes?;
+            if sizes.last().is_some_and(|size| *size <= budget) {
+                return Ok(plan);
             }
             // No quality is low enough at this resolution. As with videos,
             // lower the resolution instead of going over the cap, back at a
             // middling quality so the picture does not turn to blocks.
             let middle = ladder.len() / 2;
-            let mut size = sizes[middle];
+            let mut size = sizes[middle - 1];
             while size > budget {
                 let Some(smaller) = plan::shrink_to_budget(&plan, size, budget) else {
                     let _ = std::fs::remove_file(output);
@@ -377,6 +391,52 @@ fn convert_image(
         }
     }
     Ok(plan)
+}
+
+/// Walk down `qualities`, best first, until one fits the budget, and leave
+/// that one in `output`. Returns the sizes seen, so the last one tells whether
+/// anything fitted. Each ffmpeg call decodes the photo once for all the
+/// qualities it writes; the first call only covers two, which is where most
+/// photos stop.
+#[allow(clippy::too_many_arguments)]
+fn lower_quality(
+    tools: &Tools,
+    input: &Path,
+    output: &Path,
+    plan: &EncodePlan,
+    qualities: &[u32],
+    is_webp: bool,
+    budget: u64,
+    work: &Path,
+) -> Result<Vec<u64>, String> {
+    let ext = if is_webp { "webp" } else { "jpg" };
+    let (first, rest) = qualities.split_at(qualities.len().min(2));
+    let mut sizes = Vec::with_capacity(qualities.len());
+    for batch in [first, rest] {
+        let files: Vec<PathBuf> = batch
+            .iter()
+            .map(|q| PathBuf::from(format!("{}-{q}.{ext}", work.display())))
+            .collect();
+        let outputs: Vec<(u32, &Path)> = batch
+            .iter()
+            .zip(&files)
+            .map(|(q, f)| (*q, f.as_path()))
+            .collect();
+        ffmpeg::run_quiet(
+            tools,
+            &ffmpeg::image_command(input, &outputs, plan, is_webp),
+        )?;
+        for file in &files {
+            let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            sizes.push(size);
+            if size <= budget {
+                std::fs::copy(file, output)
+                    .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+                return Ok(sizes);
+            }
+        }
+    }
+    Ok(sizes)
 }
 
 /// What the interface needs to show a preview.
@@ -428,7 +488,7 @@ pub fn make_preview(
     } else {
         let ext = output_ext(input, info, settings);
         let out = scratch.join(format!("preview-{id}.{seq}.{ext}"));
-        let plan = convert_image(tools, input, &out, info, settings)?;
+        let plan = convert_image(tools, input, &out, info, settings, scratch)?;
         let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         Ok(Preview {
             path: out,
@@ -437,6 +497,31 @@ pub fn make_preview(
             height: plan.out_h,
         })
     }
+}
+
+/// Probe many files with up to `workers` ffprobe processes at a time. The
+/// results come back in the order of `files`.
+pub fn probe_all(
+    tools: &Tools,
+    files: &[PathBuf],
+    workers: usize,
+) -> Vec<Result<MediaInfo, String>> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<OnceLock<Result<MediaInfo, String>>> =
+        files.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(files.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(file) = files.get(i) else { break };
+                let _ = results[i].set(ffmpeg::probe(tools, file));
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().expect("every file is probed"))
+        .collect()
 }
 
 /// Result of one queue item.
