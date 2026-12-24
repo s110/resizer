@@ -543,6 +543,12 @@ $("#crf").addEventListener("input", () => { $("#crfval").textContent = $("#crf")
 $("#imgq").addEventListener("input", () => { $("#imgqval").textContent = $("#imgq").value; pushSettings(); });
 
 /* ---------- queue rendering ---------- */
+// ffmpeg failures arrive as "ffmpeg failed:" plus the end of its log, and the
+// reason is on the last line of it.
+function errorLine(error) {
+  const lines = error.split("\n").map((l) => l.trim()).filter(Boolean);
+  return lines.length > 1 && lines[0].endsWith(":") ? `${lines[0]} ${lines.at(-1)}` : lines[0] || "";
+}
 function render() {
   const q = $("#queue");
   q.replaceChildren();
@@ -566,20 +572,23 @@ function render() {
       <div>${e.status === "working" ? '<div class="bar"><i style="width:' + Math.round(e.progress * 100) + '%"></i></div>' : (after || "")}</div>
       <div><span class="chip ${chipClass}">${chipText}</span></div>
       <div>${e.status === "ready" ? '<button class="rowbtn" data-prev="' + e.id + '">previa</button>' : ""}</div>
-      ${e.error ? '<div class="errline">' + esc(e.error.split("\n")[0]) + "</div>" : ""}`;
+      ${e.error ? '<div class="errline">' + esc(errorLine(e.error)) + "</div>" : ""}`;
     q.appendChild(row);
   }
   q.querySelectorAll("[data-prev]").forEach((b) =>
     b.addEventListener("click", () => showPreview(+b.dataset.prev)));
 
   const ready = state.entries.filter((e) => e.status === "ready").length;
+  const failed = state.entries.filter((e) => e.status === "error").length;
   const done = state.entries.filter((e) => e.status === "done").length;
   const total = state.entries.length;
   $("#summary").textContent = total
-    ? `${total} archivo${total > 1 ? "s" : ""} · ${ready} por convertir · ${done} listos`
+    ? `${total} archivo${total > 1 ? "s" : ""} · ${ready} por convertir · ${done} listos` + (failed ? ` · ${failed} con error` : "")
     : "";
-  $("#convert").disabled = state.converting || ready === 0;
-  $("#convert").textContent = state.converting ? "Convirtiendo…" : "Convertir todo";
+  // A failed file can be tried again, with other settings or another folder.
+  $("#convert").disabled = state.converting || ready + failed === 0;
+  $("#convert").textContent = state.converting ? "Convirtiendo…"
+    : ready === 0 && failed > 0 ? "Reintentar" : "Convertir todo";
 }
 
 async function refresh() {
@@ -727,14 +736,15 @@ $("#picker").addEventListener("change", (e) => { addFiles(e.target.files); e.tar
 drop.addEventListener("drop", async (e) => {
   e.preventDefault();
   const items = [...(e.dataTransfer.items || [])];
+  const dropped = [...e.dataTransfer.files];
   const files = [];
   if (items.length && items[0].webkitGetAsEntry) {
-    for (const it of items) {
-      const entry = it.webkitGetAsEntry();
-      if (entry) await walkEntry(entry, files);
-    }
+    // Take every entry before the first await: the browser empties the drop
+    // as soon as this handler yields, and the rest would come back null.
+    const entries = items.map((it) => it.webkitGetAsEntry()).filter(Boolean);
+    for (const entry of entries) await walkEntry(entry, files);
   }
-  addFiles(files.length ? files : e.dataTransfer.files);
+  addFiles(files.length ? files : dropped);
 });
 
 $("#addfolder").addEventListener("click", async () => {
@@ -742,7 +752,10 @@ $("#addfolder").addEventListener("click", async () => {
   if (!path) { toast("Pega primero la ruta de la carpeta."); return; }
   try {
     const r = await api("/api/folder", { path, recursive: $("#recursive").checked });
-    toast(`Agregué ${r.added} archivo${r.added === 1 ? "" : "s"} de la carpeta.`);
+    const bad = r.unreadable;
+    toast(`Agregué ${r.added} archivo${r.added === 1 ? "" : "s"} de la carpeta.` +
+      (bad.length ? ` No pude leer ${bad.length}: ${bad.slice(0, 3).join(", ")}${bad.length > 3 ? "…" : ""}` : ""),
+      bad.length ? 8000 : undefined);
     refresh();
   } catch (e) { toast(e.message); }
 });

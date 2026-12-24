@@ -145,13 +145,16 @@ fn err_json(status: u32, msg: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     json_response(status, serde_json::json!({ "error": msg }).to_string())
 }
 
-/// Default output directory: `<home>/resizer-output`.
-pub fn default_out_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join("resizer-output")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Default output directory: `<home>/resizer-output`.
+pub fn default_out_dir() -> PathBuf {
+    home_dir().join("resizer-output")
 }
 
 /// Print a line, tolerating a closed or absent stdout (see `run`).
@@ -349,6 +352,22 @@ fn read_json_body(req: &mut Request) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&buf).map_err(|e| format!("bad json: {e}"))
 }
 
+/// A path as people type or paste it: Windows' "Copy as path" adds quotes,
+/// and `~` is only expanded by a shell, which this never goes through.
+fn typed_path(text: &str) -> PathBuf {
+    let t = text.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(t);
+    match t.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home_dir().join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(t),
+    }
+}
+
 /// Snapshot of the ffmpeg tools, or None when it still isn't installed.
 fn tools_of(ctx: &Ctx) -> Option<Tools> {
     ctx.tools.lock().unwrap().clone()
@@ -541,7 +560,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     let Some(tools) = tools_of(ctx) else {
         return err_json(503, NEED_FFMPEG);
     };
-    let dir = PathBuf::from(body["path"].as_str().unwrap_or(""));
+    let dir = typed_path(body["path"].as_str().unwrap_or(""));
     let recursive = body["recursive"].as_bool().unwrap_or(false);
     if !dir.is_dir() {
         return err_json(
@@ -556,10 +575,19 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
         return err_json(400, "No encontré imágenes ni videos en esa carpeta.");
     }
     let mut added = 0;
+    let mut unreadable: Vec<String> = Vec::new();
     for f in found {
+        let name = f
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archivo")
+            .to_string();
         let info = match ffmpeg::probe(&tools, &f) {
             Ok(i) => i,
-            Err(_) => continue,
+            Err(_) => {
+                unreadable.push(name);
+                continue;
+            }
         };
         let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
         let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
@@ -569,11 +597,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
         }
         st.entries.push(Entry {
             id,
-            name: f
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archivo")
-                .to_string(),
+            name,
             path: f,
             uploaded: false,
             size,
@@ -586,7 +610,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
         });
         added += 1;
     }
-    ok_json(&serde_json::json!({ "added": added }))
+    ok_json(&serde_json::json!({ "added": added, "unreadable": unreadable }))
 }
 
 fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -606,7 +630,7 @@ fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<V
     }
     if let Some(dir) = body["out_dir"].as_str() {
         if !dir.trim().is_empty() {
-            st.out_dir = PathBuf::from(dir.trim());
+            st.out_dir = typed_path(dir);
         }
     }
     if let Some(j) = body["jobs"].as_u64() {
@@ -654,13 +678,17 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
         if st.converting {
             return err_json(409, "Ya hay una conversión en curso.");
         }
-        if !st.entries.iter().any(|e| e.status == Status::Ready) {
+        // A failed entry is pending again: most failures are about the
+        // settings or the output folder, which the user has just corrected.
+        let pending = |e: &Entry| matches!(e.status, Status::Ready | Status::Error);
+        if !st.entries.iter().any(pending) {
             return err_json(400, "No hay archivos pendientes.");
         }
         st.converting = true;
-        for e in st.entries.iter_mut().filter(|e| e.status == Status::Ready) {
+        for e in st.entries.iter_mut().filter(|e| pending(e)) {
             e.status = Status::Working;
             e.progress = 0.0;
+            e.error = None;
         }
     }
 
