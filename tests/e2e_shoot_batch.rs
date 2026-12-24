@@ -834,16 +834,15 @@ fn shoot_folder_hover_batch_twice() {
     );
 
     // The name that looks like a pattern is used literally, for reading and
-    // for writing.
-    let escaped = out_dir.join("foto%20dia-web.jpg");
-    let escaped_dims = dims(&video_stream(&ffprobe(&escaped)));
-    let escaped_psnr = psnr_first_frame(&escaped, &refs.join("photo-ref.png"), 600, 750);
+    // for writing. Judged by its bytes: before 8.1, the ffprobe of this test
+    // cannot open such a name either.
+    let escaped = snap1.get("foto%20dia-web.jpg");
+    let twin = snap1.get("photo-web.jpg");
     c.add(
         "run1.literal_name",
-        "foto%20dia.jpg keeps its name and comes out as the same upright 600x750 crop as photo.jpg, its twin (PSNR >= 30 dB)",
-        escaped_dims == (600, 750) && escaped_psnr >= 30.0,
-        json!({"written": escaped.exists(), "dims": escaped_dims,
-               "psnr_at_least_30db": escaped_psnr >= 30.0}),
+        "foto%20dia.jpg keeps its name and comes out as the same file as photo.jpg, its twin",
+        escaped.is_some_and(|e| twin.is_some_and(|t| t.sha256 == e.sha256)),
+        json!({"written": escaped.is_some()}),
         None,
     );
 
