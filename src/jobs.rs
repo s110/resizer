@@ -25,17 +25,26 @@ pub fn is_media_path(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True for the extensions of `VIDEO_EXTS`.
+pub fn is_video_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Collect media files from a mix of files and directories.
 /// Directories are walked recursively when `recursive` is set, otherwise only
 /// their direct children are taken. Hidden files are skipped, and so is
 /// `exclude` (the output directory), so re-running a conversion never
-/// re-ingests its own results.
+/// re-ingests its own results. Each folder is read once, so a link that
+/// points back up the tree does not list the same files again.
 pub fn collect_inputs(paths: &[PathBuf], recursive: bool, exclude: Option<&Path>) -> Vec<PathBuf> {
     let excluded = exclude.map(normalized);
     let mut out = Vec::new();
+    let mut visited = HashSet::new();
     for p in paths {
         if p.is_dir() {
-            walk_dir(p, recursive, excluded.as_deref(), &mut out);
+            walk_dir(p, recursive, excluded.as_deref(), &mut visited, &mut out);
         } else if p.is_file() && is_media_path(p) {
             out.push(p.clone());
         }
@@ -50,7 +59,16 @@ fn normalized(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn walk_dir(dir: &Path, recursive: bool, exclude: Option<&Path>, out: &mut Vec<PathBuf>) {
+fn walk_dir(
+    dir: &Path,
+    recursive: bool,
+    exclude: Option<&Path>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if !visited.insert(normalized(dir)) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -67,7 +85,7 @@ fn walk_dir(dir: &Path, recursive: bool, exclude: Option<&Path>, out: &mut Vec<P
         if path.is_dir() {
             let skip = exclude.is_some_and(|ex| normalized(&path) == *ex);
             if recursive && !skip {
-                walk_dir(&path, true, exclude, out);
+                walk_dir(&path, true, exclude, visited, out);
             }
         } else if is_media_path(&path) {
             out.push(path);

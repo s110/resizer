@@ -132,6 +132,9 @@ pub struct MediaInfo {
     /// applies itself (see `orientation_filter`); images are decoded with
     /// ffmpeg's autorotation off. Unused for videos.
     pub orientation: u8,
+    /// Videos stored with non-square pixels: the (width, height) of a pixel.
+    /// None when pixels are square.
+    pub pixel_aspect: Option<(u32, u32)>,
     pub duration_s: f64,
     pub fps: f64,
     pub has_audio: bool,
@@ -140,17 +143,21 @@ pub struct MediaInfo {
 }
 
 impl MediaInfo {
-    /// Width/height as displayed (i.e. after rotation is applied).
+    /// Width/height as displayed (i.e. with square pixels, after rotation).
     pub fn display_dims(&self) -> (u32, u32) {
         let quarter_turn = if self.is_video {
             self.rotation.rem_euclid(180) == 90
         } else {
             (5..=8).contains(&self.orientation)
         };
+        let width = match self.pixel_aspect {
+            Some((n, d)) => (self.width as f64 * n as f64 / d as f64).round() as u32,
+            None => self.width,
+        };
         if quarter_turn {
-            (self.height, self.width)
+            (self.height, width)
         } else {
-            (self.width, self.height)
+            (width, self.height)
         }
     }
 }
@@ -178,6 +185,9 @@ pub struct EncodePlan {
     pub rate: RateControl,
     /// AAC audio bitrate in kbit/s; None = strip audio (or no audio track).
     pub audio_kbps: Option<u32>,
+    /// Display size to stretch non-square pixels to before the crop, which is
+    /// measured in display pixels. None when there is nothing to stretch.
+    pub unsqueeze: Option<(u32, u32)>,
     /// Filter that turns a stored image upright, applied before the crop.
     pub orient: Option<&'static str>,
 }
@@ -316,6 +326,8 @@ pub fn plan_video(info: &MediaInfo, s: &Settings) -> EncodePlan {
         fps,
         rate,
         audio_kbps: keep_audio.then_some(AUDIO_KBPS),
+        // Without a crop the final scale already lands on the display ratio.
+        unsqueeze: info.pixel_aspect.and(crop).map(|_| (dw, dh)),
         orient: if info.is_video {
             None
         } else {
@@ -330,6 +342,9 @@ pub fn filter_chain(plan: &EncodePlan) -> String {
     let mut parts = Vec::new();
     if let Some(orient) = plan.orient {
         parts.push(orient.to_string());
+    }
+    if let Some((w, h)) = plan.unsqueeze {
+        parts.push(format!("scale={w}:{h}"));
     }
     if let Some((cw, ch)) = plan.crop {
         parts.push(format!("crop={cw}:{ch}"));
@@ -366,6 +381,7 @@ mod tests {
             height: h,
             rotation: 0,
             orientation: 1,
+            pixel_aspect: None,
             duration_s: dur,
             fps: 30.0,
             has_audio: true,

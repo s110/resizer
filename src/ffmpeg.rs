@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::install;
 use crate::plan::{EncodePlan, MediaInfo, RateControl};
-use crate::NoWindow;
+use crate::{jobs, NoWindow};
 
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -154,6 +154,19 @@ pub fn has_encoder(tools: &Tools, name: &str) -> bool {
     }
 }
 
+/// iPhones store HEIC photos as a grid of tiles. ffmpeg only joins them
+/// outside a plain `-vf` chain, and ffprobe reports the size of one tile, so
+/// a plan made from it would crop a corner of the photo.
+const HEIC_TILES: &str = "this HEIC photo is stored as a grid of tiles, which resizer cannot \
+convert: export it as jpg or png first";
+
+/// A path as ffmpeg and ffprobe must receive it. They read a bare relative
+/// name such as `take:2.mp4` as a URL with the protocol `take`; an absolute
+/// path is never mistaken for one.
+fn file_arg(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Probe a media file with ffprobe (JSON output).
 pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
     let out = Command::new(&tools.ffprobe)
@@ -165,7 +178,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
             "-show_streams",
             "-show_format",
         ])
-        .arg(path)
+        .arg(file_arg(path))
         .no_window()
         .output()
         .map_err(|e| format!("failed to run ffprobe: {e}"))?;
@@ -179,6 +192,17 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
     let v: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("bad ffprobe output: {e}"))?;
     let mut info = parse_probe(&v, std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))?;
+    // Streamed recordings (a browser's MediaRecorder, a capture that was cut)
+    // carry no duration. They are still videos: measure them instead of
+    // taking their first frame for a photo.
+    if !info.is_video && info.duration_s <= 0.0 && jobs::is_video_path(path) {
+        if let Some((duration_s, fps)) = measure_duration(tools, path) {
+            info.is_video = true;
+            info.orientation = 1;
+            info.duration_s = duration_s;
+            info.fps = fps;
+        }
+    }
     // ffprobe does not report EXIF orientation at stream level, and ffmpeg
     // versions disagree on which formats they rotate by themselves (6.1 turns
     // JPEG but not PNG, 8.x turns both). Read it from the file so the plan and
@@ -189,6 +213,36 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
         }
     }
     Ok(info)
+}
+
+/// Duration and average frame rate of a video whose container declares
+/// neither, from its packet timestamps. This reads the whole file but decodes
+/// nothing. None when there is a single frame, or no usable timestamps.
+fn measure_duration(tools: &Tools, path: &Path) -> Option<(f64, f64)> {
+    let out = Command::new(&tools.ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(file_arg(path))
+        .stdin(Stdio::null())
+        .no_window()
+        .output()
+        .ok()?;
+    let (mut frames, mut first, mut last) = (0u64, f64::INFINITY, f64::NEG_INFINITY);
+    for t in String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim_matches([',', ' ', '\r']).parse::<f64>().ok())
+    {
+        frames += 1;
+        first = first.min(t);
+        last = last.max(t);
+    }
+    let span = last - first;
+    if frames < 2 || span <= 0.0 {
+        return None;
+    }
+    // The last frame stays on screen for one more interval.
+    let interval = span / (frames - 1) as f64;
+    Some((span + interval, 1.0 / interval))
 }
 
 /// How much of an image to scan for EXIF. JPEG and PNG keep it before the
@@ -321,10 +375,8 @@ fn tiff_orientation(t: &[u8]) -> Option<u8> {
 pub fn parse_probe(v: &serde_json::Value, size_bytes: u64) -> Result<MediaInfo, String> {
     let empty = Vec::new();
     let streams = v["streams"].as_array().unwrap_or(&empty);
-    let video = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .ok_or("no video/image stream found")?;
+    let mut pictures = streams.iter().filter(|s| s["codec_type"] == "video");
+    let video = pictures.next().ok_or("no video/image stream found")?;
     let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
 
     let width = video["width"].as_u64().unwrap_or(0) as u32;
@@ -363,6 +415,20 @@ pub fn parse_probe(v: &serde_json::Value, size_bytes: u64) -> Result<MediaInfo, 
         .as_str()
         .and_then(|s| s.parse::<u64>().ok());
     let is_video = duration_s > 0.05 && nb_frames != Some(1);
+    // The first tile is `video`; any other one gives the grid away.
+    if !is_video && pictures.any(|s| s["disposition"]["dependent"] == 1) {
+        return Err(HEIC_TILES.into());
+    }
+
+    // Camcorder footage (AVCHD, HDV, DV) stores pixels that are not square.
+    // Photos do not: a JPEG's density tags are print settings that viewers
+    // ignore. Ratios within 1% of square are encoder rounding.
+    let pixel_aspect = video["sample_aspect_ratio"]
+        .as_str()
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(n, d)| Some((n.parse::<u32>().ok()?, d.parse::<u32>().ok()?)))
+        .filter(|&(n, d)| is_video && n > 0 && d > 0)
+        .filter(|&(n, d)| (n as f64 / d as f64 - 1.0).abs() > 0.01);
 
     // Images are encoded with -noautorotate, so a stream-level rotation (HEIC)
     // becomes an orientation we apply ourselves. EXIF, when present, wins
@@ -383,6 +449,7 @@ pub fn parse_probe(v: &serde_json::Value, size_bytes: u64) -> Result<MediaInfo, 
         height,
         rotation,
         orientation,
+        pixel_aspect,
         duration_s,
         fps,
         has_audio,
@@ -412,7 +479,7 @@ fn base_video_args(
         "-hide_banner".into(),
         "-y".into(),
         "-i".into(),
-        input.display().to_string(),
+        file_arg(input).display().to_string(),
     ];
     if let Some(t) = trim_s {
         a.extend(["-t".into(), format!("{t}")]);
@@ -461,7 +528,7 @@ pub fn preview_command(
     }
     a.extend(audio_args(plan));
     a.extend(["-movflags".into(), "+faststart".into()]);
-    a.push(output.display().to_string());
+    a.push(file_arg(output).display().to_string());
     a
 }
 
@@ -485,7 +552,7 @@ pub fn video_commands(
             a.extend(audio);
             a.extend(["-movflags".into(), "+faststart".into()]);
             a.extend(progress);
-            a.push(output.display().to_string());
+            a.push(file_arg(output).display().to_string());
             vec![a]
         }
         RateControl::TwoPass { video_kbps } => {
@@ -526,7 +593,7 @@ pub fn video_commands(
             p2.extend(audio);
             p2.extend(["-movflags".into(), "+faststart".into()]);
             p2.extend(progress);
-            p2.push(output.display().to_string());
+            p2.push(file_arg(output).display().to_string());
             vec![p1, p2]
         }
     }
@@ -550,7 +617,7 @@ pub fn image_command(
         "-y".into(),
         "-noautorotate".into(),
         "-i".into(),
-        input.display().to_string(),
+        file_arg(input).display().to_string(),
         "-vf".into(),
         format!(
             "{},sidedata=mode=delete:type=DISPLAYMATRIX",
@@ -566,6 +633,8 @@ pub fn image_command(
             "libwebp".into(),
             "-q:v".into(),
             format!("{quality}"),
+            "-f".into(),
+            "webp".into(),
         ]);
     } else if output
         .extension()
@@ -576,7 +645,12 @@ pub fn image_command(
     } else {
         a.extend(["-q:v".into(), format!("{quality}")]);
     }
-    a.push(output.display().to_string());
+    if !is_webp {
+        // Without -update, a name such as "foto%20dia" is a pattern for an
+        // image sequence and ffmpeg writes to some other file.
+        a.extend(["-update".into(), "1".into()]);
+    }
+    a.push(file_arg(output).display().to_string());
     a
 }
 
@@ -602,8 +676,10 @@ pub fn run_with_progress(
     let stderr = child.stderr.take().unwrap();
     let err_tail = std::thread::spawn(move || {
         let mut tail: Vec<String> = Vec::new();
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            tail.push(line);
+        // ffmpeg echoes the file's own tags, which may not be UTF-8: read
+        // bytes, or the first bad tag would end the log before the error.
+        for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+            tail.push(String::from_utf8_lossy(&line).trim_end().to_string());
             if tail.len() > 30 {
                 tail.remove(0);
             }
@@ -668,6 +744,7 @@ mod tests {
             fps: Some(30.0),
             rate: RateControl::Crf(23),
             audio_kbps: None,
+            unsqueeze: None,
             orient: None,
         }
     }
