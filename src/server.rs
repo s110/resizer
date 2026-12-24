@@ -591,7 +591,10 @@ fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<V
     let mut st = ctx.state.lock().unwrap();
     if let Some(s) = body.get("settings") {
         match serde_json::from_value::<Settings>(s.clone()) {
-            Ok(parsed) => st.settings = parsed,
+            Ok(parsed) => match parsed.validate() {
+                Ok(()) => st.settings = parsed,
+                Err(e) => return err_json(400, &e),
+            },
             Err(e) => return err_json(400, &format!("bad settings: {e}")),
         }
     }
@@ -623,15 +626,15 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
         (e.path.clone(), e.info.clone(), st.settings.clone())
     };
     match jobs::make_preview(&tools, &path, &info, &settings, &ctx.scratch, id) {
-        Ok((out, est)) => {
-            let plan = crate::plan::plan_video(&info, &settings);
-            ok_json(&serde_json::json!({
-                "url": format!("/file/{}/preview/{}", id, out.file_name().unwrap().to_string_lossy()),
-                "est_bytes": est,
-                "width": plan.out_w,
-                "height": plan.out_h,
-            }))
-        }
+        Ok(p) => ok_json(&serde_json::json!({
+            "url": format!(
+                "/file/{id}/preview/{}",
+                p.path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "est_bytes": p.est_bytes,
+            "width": p.width,
+            "height": p.height,
+        })),
         Err(e) => err_json(500, &e),
     }
 }

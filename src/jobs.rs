@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use crate::ffmpeg::{self, Tools};
-use crate::plan::{self, ImageFormat, MediaInfo, RateControl, Settings};
+use crate::plan::{self, EncodePlan, ImageFormat, MediaInfo, RateControl, Settings};
 
 /// File extensions we accept as inputs.
 pub const VIDEO_EXTS: &[&str] = &[
@@ -242,7 +242,7 @@ pub fn convert_file(
             &mut on_progress,
         )
     } else {
-        convert_image(tools, input, &partial, &info, settings).map(|()| on_progress(1.0))
+        convert_image(tools, input, &partial, &info, settings).map(|_| on_progress(1.0))
     };
     let out_bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
     let result = result
@@ -289,14 +289,16 @@ fn convert_video(
     result
 }
 
+/// Encode one image and return the plan it was made with: under a size cap
+/// the final dimensions may be smaller than the settings ask for.
 fn convert_image(
     tools: &Tools,
     input: &Path,
     output: &Path,
     info: &MediaInfo,
     settings: &Settings,
-) -> Result<(), String> {
-    let plan = plan::plan_video(info, settings);
+) -> Result<EncodePlan, String> {
+    let mut plan = plan::plan_video(info, settings);
     let is_webp = output
         .extension()
         .map(|e| e.eq_ignore_ascii_case("webp"))
@@ -310,14 +312,19 @@ fn convert_image(
         .map(|e| e.eq_ignore_ascii_case("png"))
         .unwrap_or(false);
 
+    let encode = |plan: &EncodePlan, q: u32| -> Result<u64, String> {
+        let args = ffmpeg::image_command(input, output, plan, q, is_webp);
+        ffmpeg::run_quiet(tools, &args)?;
+        // A missing file is reported as such by the caller (size 0).
+        Ok(std::fs::metadata(output).map(|m| m.len()).unwrap_or(0))
+    };
+
     match settings.max_mb {
         // PNG is lossless: there is no quality ladder to walk. Encode once and
         // be honest if the result cannot meet the budget.
         Some(mb) if is_png => {
-            let args = ffmpeg::image_command(input, output, &plan, 0, false);
-            ffmpeg::run_quiet(tools, &args)?;
             let budget = (mb * 1024.0 * 1024.0) as u64;
-            let size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
+            let size = encode(&plan, 0)?;
             if size > budget {
                 let _ = std::fs::remove_file(output);
                 return Err(format!(
@@ -327,7 +334,6 @@ fn convert_image(
                     mb
                 ));
             }
-            Ok(())
         }
         // Auto-tune: walk the quality ladder until the file fits the budget.
         Some(mb) => {
@@ -338,18 +344,28 @@ fn convert_image(
                 ImageFormat::Jpg
             };
             let ladder = plan::image_quality_ladder(format);
-            let last = *ladder.last().expect("ladder is never empty");
+            let mut sizes = Vec::with_capacity(ladder.len());
             for q in &ladder {
-                let args = ffmpeg::image_command(input, output, &plan, *q, is_webp);
-                ffmpeg::run_quiet(tools, &args)?;
-                let size = std::fs::metadata(output)
-                    .map(|m| m.len())
-                    .unwrap_or(u64::MAX);
-                if size <= budget || *q == last {
-                    return Ok(());
+                sizes.push(encode(&plan, *q)?);
+                if sizes.last().is_some_and(|size| *size <= budget) {
+                    return Ok(plan);
                 }
             }
-            Ok(())
+            // No quality is low enough at this resolution. As with videos,
+            // lower the resolution instead of going over the cap, back at a
+            // middling quality so the picture does not turn to blocks.
+            let middle = ladder.len() / 2;
+            let mut size = sizes[middle];
+            while size > budget {
+                let Some(smaller) = plan::shrink_to_budget(&plan, size, budget) else {
+                    let _ = std::fs::remove_file(output);
+                    return Err(format!(
+                        "this image does not fit in {mb} MB at any resolution: raise the size cap"
+                    ));
+                };
+                plan = smaller;
+                size = encode(&plan, ladder[middle])?;
+            }
         }
         None => {
             let q = if is_webp {
@@ -357,14 +373,24 @@ fn convert_image(
             } else {
                 plan::jpeg_q_from_percent(settings.image_quality)
             };
-            let args = ffmpeg::image_command(input, output, &plan, q, is_webp);
-            ffmpeg::run_quiet(tools, &args)
+            encode(&plan, q)?;
         }
     }
+    Ok(plan)
+}
+
+/// What the interface needs to show a preview.
+pub struct Preview {
+    pub path: PathBuf,
+    /// Estimated size of the full conversion.
+    pub est_bytes: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Encode a short, fast preview of a video (or a scaled image) reflecting the
-/// current settings. Returns (preview_path, estimated_full_bytes).
+/// current settings. Every call writes its own file, so two previews of the
+/// same entry never overwrite each other while the browser reads them.
 pub fn make_preview(
     tools: &Tools,
     input: &Path,
@@ -372,12 +398,14 @@ pub fn make_preview(
     settings: &Settings,
     scratch: &Path,
     id: u64,
-) -> Result<(PathBuf, u64), String> {
+) -> Result<Preview, String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     std::fs::create_dir_all(scratch).map_err(|e| format!("scratch dir: {e}"))?;
     if info.is_video {
         let clip = info.duration_s.min(2.5);
         let plan = plan::plan_video(info, settings);
-        let out = scratch.join(format!("preview-{id}.mp4"));
+        let out = scratch.join(format!("preview-{id}.{seq}.mp4"));
         let args = ffmpeg::preview_command(input, &out, &plan, Some(clip));
         ffmpeg::run_quiet(tools, &args)?;
         let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
@@ -391,13 +419,23 @@ pub fn make_preview(
             RateControl::Crf(_) if clip > 0.0 => (bytes as f64 * (info.duration_s / clip)) as u64,
             _ => bytes,
         };
-        Ok((out, est))
+        Ok(Preview {
+            path: out,
+            est_bytes: est,
+            width: plan.out_w,
+            height: plan.out_h,
+        })
     } else {
         let ext = output_ext(input, info, settings);
-        let out = scratch.join(format!("preview-{id}.{ext}"));
-        convert_image(tools, input, &out, info, settings)?;
+        let out = scratch.join(format!("preview-{id}.{seq}.{ext}"));
+        let plan = convert_image(tools, input, &out, info, settings)?;
         let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-        Ok((out, bytes))
+        Ok(Preview {
+            path: out,
+            est_bytes: bytes,
+            width: plan.out_w,
+            height: plan.out_h,
+        })
     }
 }
 

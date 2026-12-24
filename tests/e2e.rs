@@ -117,6 +117,51 @@ fn keep_audio_overrides_hover_mute_and_still_fits_the_budget() {
 }
 
 #[test]
+fn a_photo_no_quality_can_fit_shrinks_and_a_missing_input_is_an_error() {
+    require_ffmpeg!();
+    let dir = tmp_dir("tiny-budget");
+    // Pure noise is the worst case for JPEG: at the hover size even the
+    // lowest quality is several times over a 50 KB cap.
+    let src = dir.join("noise.jpg");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("nullsrc=size=1500x1200,geq=random(1)*255:128:128")
+        .args(["-frames:v", "1", "-q:v", "2"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let out_dir = dir.join("out");
+    let run = Command::new(bin())
+        .arg("convert")
+        .arg(&src)
+        .arg(dir.join("typo.jpg"))
+        .args(["--preset", "hover", "--max-mb", "0.05", "--out"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "a missing input must not exit 0");
+    assert!(
+        err.contains("typo.jpg"),
+        "must name the missing file: {err}"
+    );
+
+    // The other input is still converted, within the cap and in shape.
+    let out = out_dir.join("noise-web.jpg");
+    let size = std::fs::metadata(&out).unwrap().len();
+    assert!(size <= 52_428, "over the 0.05 MB cap: {size} bytes");
+    let (w, h, _) = probe_dims(&out);
+    assert!(h < 1200 && h >= 100, "should shrink the frame, got {w}x{h}");
+    assert!(
+        (w as f64 / h as f64 - 0.8).abs() <= 2.0 / h as f64,
+        "hover ratio lost: {w}x{h}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn probe_subcommand_reports_media_info() {
     require_ffmpeg!();
     let dir = tmp_dir("probe");

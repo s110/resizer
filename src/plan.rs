@@ -86,6 +86,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Reject values that no encode can honour, before anything runs.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.max_mb {
+            Some(mb) if !(mb.is_finite() && mb > 0.0) => {
+                Err("El peso máximo debe ser mayor que 0 MB.".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Defaults tuned for the kamiru.art hover cards: 4:5 crop, muted,
     /// capped to 10 MB at up to 1080x1350.
     pub fn hover() -> Self {
@@ -282,7 +292,7 @@ pub fn plan_video(info: &MediaInfo, s: &Settings) -> EncodePlan {
     let keep_audio = info.has_audio && !s.strip_audio;
     let rate = match s.max_mb {
         Some(mb) if info.duration_s > 0.05 => {
-            let budget_bits = mb.max(0.1) * 1024.0 * 1024.0 * 8.0 * CONTAINER_MARGIN;
+            let budget_bits = mb * 1024.0 * 1024.0 * 8.0 * CONTAINER_MARGIN;
             let audio_bits = if keep_audio {
                 AUDIO_KBPS as f64 * 1000.0 * info.duration_s
             } else {
@@ -363,6 +373,25 @@ pub fn image_quality_ladder(format: ImageFormat) -> Vec<u32> {
         // mjpeg -q:v scale (2 = best).
         _ => vec![2, 3, 5, 7, 10, 14, 18, 24, 31],
     }
+}
+
+/// The same image plan at a smaller resolution, chosen so that a file that
+/// came out at `size` bytes lands under `budget`. None when the frame is
+/// already as small as it is worth making.
+pub fn shrink_to_budget(plan: &EncodePlan, size: u64, budget: u64) -> Option<EncodePlan> {
+    const MIN_SIDE: u32 = 16;
+    if plan.out_w.max(plan.out_h) <= MIN_SIDE {
+        return None;
+    }
+    // Bytes grow roughly with the pixel count. Aim a little low, and always
+    // make real progress: small files do not shrink as fast as their area.
+    let factor = ((budget as f64 / size as f64).sqrt() * 0.97).clamp(0.1, 0.9);
+    let shrink = |n: u32| even((n as f64 * factor) as u32);
+    Some(EncodePlan {
+        out_w: shrink(plan.out_w),
+        out_h: shrink(plan.out_h),
+        ..plan.clone()
+    })
 }
 
 /// Map a 1..=100 UI quality slider to the mjpeg -q:v scale (2 best .. 31 worst).
