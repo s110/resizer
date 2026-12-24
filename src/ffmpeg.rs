@@ -637,13 +637,14 @@ pub fn video_commands(
     }
 }
 
-/// Build the ffmpeg invocation for an image encode.
-/// `quality` is in the target encoder's own scale (see plan::image_quality_ladder).
+/// Build the ffmpeg invocation that encodes one image to each of `outputs`,
+/// as (quality, file). Decoding a photo costs far more than writing it at web
+/// size, so several qualities in one call cost little more than one.
+/// Quality is in the target encoder's own scale (see plan::image_quality_ladder).
 pub fn image_command(
     input: &Path,
-    output: &Path,
+    outputs: &[(u32, &Path)],
     plan: &EncodePlan,
-    quality: u32,
     is_webp: bool,
 ) -> Vec<String> {
     // The plan already turns the picture upright (plan.orient), so ffmpeg must
@@ -652,9 +653,15 @@ pub fn image_command(
     // into PNG eXIf). Only the display matrix is dropped: ICC profiles stay.
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-noautorotate".into()];
     a.extend(literal_input(input).iter().map(|o| o.to_string()));
-    a.extend([
-        "-i".into(),
-        file_arg(input).display().to_string(),
+    a.extend(["-i".into(), file_arg(input).display().to_string()]);
+    for (quality, output) in outputs {
+        a.extend(image_output_args(output, plan, *quality, is_webp));
+    }
+    a
+}
+
+fn image_output_args(output: &Path, plan: &EncodePlan, quality: u32, is_webp: bool) -> Vec<String> {
+    let mut a: Vec<String> = vec![
         "-vf".into(),
         format!(
             "{},sidedata=mode=delete:type=DISPLAYMATRIX",
@@ -663,7 +670,7 @@ pub fn image_command(
         "-frames:v".into(),
         "1".into(),
         "-an".into(),
-    ]);
+    ];
     if is_webp {
         a.extend([
             "-c:v".into(),
@@ -831,9 +838,8 @@ mod tests {
     fn image_command_picks_the_right_encoder() {
         let webp = image_command(
             Path::new("a.png"),
-            Path::new("a.webp"),
+            &[(80, Path::new("a.webp"))],
             &plan_crf(),
-            80,
             true,
         )
         .join(" ");
@@ -844,9 +850,8 @@ mod tests {
 
         let jpg = image_command(
             Path::new("a.png"),
-            Path::new("a.jpg"),
+            &[(4, Path::new("a.jpg"))],
             &plan_crf(),
-            4,
             false,
         )
         .join(" ");

@@ -168,6 +168,11 @@ stateDiagram-v2
 - **R4 (verificado, bajo).** Cerrar la pestaña no detiene la tanda. La tanda
   termina sola y el estado queda en el servidor. Ya figura en
   `ARCHITECTURE.md` §5; no hay cancelación (CONCERNS §1).
+- **R5 (verificado, bajo).** La página pedía el estado desde tres sitios a la
+  vez (sondeo, subidas, botones) y una respuesta vieja podía llegar después de
+  una nueva. **Arreglado** (2026-12-24): `refresh()` hace una petición por vez
+  y encadena otra si se la llama mientras tanto. La lista conserva sus filas
+  entre sondeos, así que el foco del teclado ya no se pierde.
 
 ### 3.2) Archivo de salida en disco
 
@@ -324,14 +329,18 @@ stateDiagram-v2
   `x264-pass-<pid>-<n>-` (`src/jobs.rs:177-180`). Los nombres que x264
   escribe (`-0.log`, `-0.log.mbtree`) se comprobaron con el ffmpeg local. Sin
   test: reproducirlo pide 11 jobs de dos pasadas solapados en el tiempo, y
-  ese orden no es determinista.
+  ese orden no es determinista. Desde el 2026-12-24 el prefijo es
+  `work-<pid>-<n>` y la función se llama `cleanup_work`: también lo usan las
+  fotos que se prueban a varias calidades (3.4).
 - **R2 (verificado, bajo).** Un kill entre pasadas deja los passlogs en el
   scratch (ver 3.2 R2).
 
 ### 3.4) Presupuesto de peso (escalera de imágenes y plan de video)
 
 **Propósito.** Hacer que la salida quepa en `max_mb`. Las imágenes bajan de
-calidad peldaño a peldaño. Los videos calculan un bitrate una sola vez.
+calidad peldaño a peldaño, en tres llamadas a ffmpeg como máximo (una calidad,
+dos y el resto), porque decodificar la foto cuesta más que escribirla. Los
+videos calculan un bitrate una sola vez.
 
 **Dónde.**
 

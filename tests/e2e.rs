@@ -165,6 +165,68 @@ fn a_photo_no_quality_can_fit_shrinks_and_a_missing_input_is_an_error() {
 }
 
 #[test]
+fn a_photo_over_the_cap_gives_up_quality_before_resolution() {
+    require_ffmpeg!();
+    // Grain at the hover size (960x1200): the cap falls in the lower half of
+    // the qualities of both formats, well above what the last one needs.
+    const CAP: (&str, u64) = ("0.29", 304_087);
+    let dir = tmp_dir("quality");
+    let src = dir.join("grain.jpg");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1500x1200,noise=alls=30:all_seed=7")
+        .args(["-frames:v", "1", "-q:v", "2"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let encoders = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .unwrap();
+    let mut formats = vec!["jpg"];
+    if String::from_utf8_lossy(&encoders.stdout).contains(" libwebp ") {
+        formats.push("webp");
+    } else {
+        // Homebrew's build has none; the one Linux CI installs must.
+        assert!(
+            std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
+            "this ffmpeg cannot write webp: its half of the test would never run"
+        );
+        eprintln!("SKIP webp: this ffmpeg has no libwebp");
+    }
+    for format in formats {
+        let out_dir = dir.join(format);
+        let run = Command::new(bin())
+            .arg("convert")
+            .arg(&src)
+            .args(["--preset", "hover", "--max-mb", CAP.0])
+            .args(["--image-format", format, "--out"])
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{format}: {}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+        let out = out_dir.join(format!("grain-web.{format}"));
+        let (w, h, _) = probe_dims(&out);
+        assert_eq!((w, h), (960, 1200), "{format}: resolution lost for nothing");
+        let size = std::fs::metadata(&out).unwrap().len();
+        assert!(
+            (CAP.1 / 2..=CAP.1).contains(&size),
+            "{format}: {size} bytes for a cap of {}",
+            CAP.1
+        );
+        let files = std::fs::read_dir(&out_dir).unwrap().count();
+        assert_eq!(files, 1, "{format}: leftovers in the output folder");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn probe_subcommand_reports_media_info() {
     require_ffmpeg!();
     let dir = tmp_dir("probe");

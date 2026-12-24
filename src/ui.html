@@ -9,7 +9,7 @@
   :root {
     --bg: #ffffff;
     --ink: #000000;
-    --grey: #767676;
+    --grey: #6e6e6e;
     --line: #e6e6e6;
     --panel: #fafafa;
     --ok: #2e7d32;
@@ -26,7 +26,7 @@
     }
   }
   :root[data-theme="light"] {
-    --bg: #ffffff; --ink: #000000; --grey: #767676; --line: #e6e6e6;
+    --bg: #ffffff; --ink: #000000; --grey: #6e6e6e; --line: #e6e6e6;
     --panel: #fafafa; --ok: #2e7d32; --err: #b3261e;
     --accent: #000000; --accent-ink: #ffffff;
   }
@@ -67,7 +67,7 @@
     display: grid; grid-template-columns: minmax(0, 1fr) 340px;
     gap: 0; min-height: calc(100vh - 60px);
   }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
 
   /* ---------- left: drop zone + queue ---------- */
   .left { padding: 24px 28px; display: flex; flex-direction: column; gap: 20px; }
@@ -91,6 +91,15 @@
     grid-template-columns: minmax(0,1fr) 90px 110px 130px 84px;
     gap: 12px; align-items: center;
     padding: 10px 0; border-bottom: 1px solid var(--line);
+  }
+  /* The columns on the right take 460px: where that leaves no room for the
+     name, it gets a line of its own. The queue shares the width with the
+     panel only above 900px. */
+  @media (max-width: 640px), (min-width: 901px) and (max-width: 1180px) {
+    .row { grid-template-columns: 1fr 1fr auto auto; row-gap: 6px; }
+    .row > :first-child { grid-column: 1 / -1; }
+    .folder-row { flex-wrap: wrap; }
+    .folder-row input[type="text"] { flex-basis: 100%; }
   }
   .row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .meta { color: var(--grey); font-size: 12px; }
@@ -258,6 +267,12 @@
   }
   #abbox .tag.a { left: 10px; }
   #abbox .tag.b { right: 10px; }
+  /* What stands in for an original the browser has no decoder for. */
+  .nomedia {
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    padding: 48px 24px; height: 100%; color: var(--grey); background: var(--panel);
+  }
+  #ablayerA .nomedia { width: var(--split, 50%); }
   .ab-hint { color: var(--grey); font-size: 12px; text-align: center; }
 
   #toast {
@@ -286,7 +301,7 @@
     </div>
 
     <div class="group">
-      <span class="label">Carpeta completa (sin subir nada: se procesa donde está)</span>
+      <label class="label" for="folderpath">Carpeta completa (sin subir nada: se procesa donde está)</label>
       <div class="folder-row">
         <input id="folderpath" type="text" placeholder="Pega la ruta de la carpeta, ej. C:\Users\kami\Videos\hover">
         <label class="check"><input id="recursive" type="checkbox"> incluir subcarpetas</label>
@@ -294,19 +309,19 @@
       </div>
     </div>
 
-    <div id="queue" aria-live="polite"></div>
+    <div id="queue"></div>
 
     <div class="actions">
       <button class="btn primary" id="convert">Convertir todo</button>
       <button class="btn" id="clear">Vaciar lista</button>
-      <span id="summary" class="num"></span>
+      <span id="summary" class="num" role="status"></span>
     </div>
   </section>
 
   <aside class="panel">
     <div class="group">
       <span class="label">Formato del sitio</span>
-      <div class="ratios" id="ratios">
+      <div class="ratios" id="ratios" role="group" aria-label="Formato del sitio">
         <button class="ratio" data-r="hover45" data-preset="hover"><i></i><small>Hover 4:5</small></button>
         <button class="ratio" data-r="square" data-preset="square"><i></i><small>1:1</small></button>
         <button class="ratio" data-r="landscape169" data-preset="landscape"><i></i><small>16:9</small></button>
@@ -317,16 +332,16 @@
 
     <div class="group">
       <span class="label">Auto-ajuste de peso</span>
-      <div class="switch"><span>Limitar peso del archivo</span><input type="checkbox" id="capOn"></div>
-      <div class="field"><span>Peso máximo</span>
-        <span><input type="number" id="maxmb" min="0.2" step="0.5" value="10"> MB</span></div>
+      <label class="switch"><span>Limitar peso del archivo</span><input type="checkbox" id="capOn"></label>
+      <label class="field"><span>Peso máximo</span>
+        <span><input type="number" id="maxmb" min="0.2" step="0.5" value="10"> MB</span></label>
       <p class="hint">Con esto activado, el bitrate y la resolución se calculan solos para no pasarse del peso.</p>
     </div>
 
     <div class="group">
       <span class="label">Resolución máxima</span>
-      <div class="field"><span>Ancho</span><span><input type="number" id="maxw" min="16" step="2" value="1080"> px</span></div>
-      <div class="field"><span>Alto</span><span><input type="number" id="maxh" min="16" step="2" value="1350"> px</span></div>
+      <label class="field"><span>Ancho</span><span><input type="number" id="maxw" min="16" step="2" value="1080"> px</span></label>
+      <label class="field"><span>Alto</span><span><input type="number" id="maxh" min="16" step="2" value="1350"> px</span></label>
     </div>
 
     <div class="group">
@@ -334,31 +349,31 @@
       <div class="field"><span>Calidad (CRF <span id="crfval" class="num">23</span>)</span></div>
       <div class="field"><input type="range" id="crf" min="18" max="32" value="23" aria-label="Calidad CRF"></div>
       <p class="hint" id="crfhint">18 = casi sin pérdida · 32 = archivo mínimo. Se ignora si limitas el peso.</p>
-      <div class="field"><span>FPS máximo</span>
+      <label class="field"><span>FPS máximo</span>
         <select id="fps">
           <option value="">como el original</option>
           <option value="24">24</option>
           <option value="30" selected>30</option>
           <option value="60">60</option>
-        </select></div>
-      <div class="field"><span>Velocidad de codificado</span>
+        </select></label>
+      <label class="field"><span>Velocidad de codificado</span>
         <select id="speed">
           <option value="veryfast">rápido</option>
           <option value="medium" selected>equilibrado</option>
           <option value="slow">lento (comprime mejor)</option>
-        </select></div>
-      <div class="switch"><span>Quitar audio</span><input type="checkbox" id="mute" checked></div>
+        </select></label>
+      <label class="switch"><span>Quitar audio</span><input type="checkbox" id="mute" checked></label>
     </div>
 
     <div class="group">
       <span class="label">Imágenes</span>
-      <div class="field"><span>Formato de salida</span>
+      <label class="field"><span>Formato de salida</span>
         <select id="imgfmt">
           <option value="keep" selected>mismo formato</option>
           <option value="webp">webp (recomendado)</option>
           <option value="jpg">jpg</option>
           <option value="png">png</option>
-        </select></div>
+        </select></label>
       <div class="field"><span>Calidad (<span id="imgqval" class="num">85</span>%)</span></div>
       <div class="field"><input type="range" id="imgq" min="30" max="100" value="85" aria-label="Calidad de imagen"></div>
     </div>
@@ -369,8 +384,8 @@
         <input type="text" id="outdir" aria-label="Carpeta de salida">
         <button class="linkbtn" id="openout">abrir</button>
       </div>
-      <div class="field"><span>Archivos a la vez</span>
-        <span><input type="number" id="jobsn" min="1" max="16" value="4"></span></div>
+      <label class="field"><span>Archivos a la vez</span>
+        <span><input type="number" id="jobsn" min="1" max="16" value="4"></span></label>
       <p class="hint">Los originales nunca se tocan: todo se guarda como copia nueva.</p>
     </div>
   </aside>
@@ -405,7 +420,8 @@
     </div>
 
     <div id="abwrap">
-      <div id="abbox">
+      <div id="abbox" tabindex="0" role="slider" aria-label="Línea entre el original y el resultado"
+        aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
         <div class="layer before" id="ablayerA"></div>
         <div class="layer after" id="ablayerB"></div>
         <div id="abhandle"></div>
@@ -435,6 +451,8 @@ const TOKEN = document.querySelector('meta[name="resizer-token"]').content;
 const state = {
   entries: [], converting: false, ffmpegReady: true,
   previewMode: "ab", preview: null,
+  // Files of the current uploads: sent so far, and in total.
+  uploaded: 0, uploading: 0,
 };
 let pollTimer = null;
 
@@ -455,6 +473,7 @@ function toast(msg, ms = 3200) {
   clearTimeout(t._h);
   t._h = setTimeout(() => (t.style.display = "none"), ms);
 }
+const GONE = "resizer ya no está abierto. Vuelve a abrirlo para continuar.";
 // No body means GET. The server routes every action that changes state as
 // POST only, so those calls pass `{}` even when they have nothing to send.
 async function api(path, body) {
@@ -464,7 +483,7 @@ async function api(path, body) {
       ? {}
       : { "Content-Type": "application/json", "X-Resizer-Token": TOKEN },
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  }).catch(() => { throw new Error(GONE); });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ("Error " + res.status));
   return data;
@@ -485,8 +504,14 @@ function settingsFromPanel() {
     image_quality: +$("#imgq").value,
   };
 }
+function selectRatio(ratio) {
+  document.querySelectorAll(".ratio").forEach((b) => {
+    b.classList.toggle("on", b.dataset.r === ratio);
+    b.setAttribute("aria-pressed", String(b.dataset.r === ratio));
+  });
+}
 function panelFromSettings(s) {
-  document.querySelectorAll(".ratio").forEach((b) => b.classList.toggle("on", b.dataset.r === s.ratio));
+  selectRatio(s.ratio);
   $("#maxw").value = s.max_width;
   $("#maxh").value = s.max_height;
   $("#capOn").checked = s.max_mb != null;
@@ -526,8 +551,7 @@ const PRESET_BOX = {
 };
 document.querySelectorAll(".ratio").forEach((b) =>
   b.addEventListener("click", () => {
-    document.querySelectorAll(".ratio").forEach((x) => x.classList.remove("on"));
-    b.classList.add("on");
+    selectRatio(b.dataset.r);
     const [w, h, mute, mb] = PRESET_BOX[b.dataset.r];
     $("#maxw").value = w; $("#maxh").value = h;
     if (b.dataset.r === "hover45") { $("#mute").checked = mute; $("#capOn").checked = true; $("#maxmb").value = mb; }
@@ -549,61 +573,114 @@ function errorLine(error) {
   const lines = error.split("\n").map((l) => l.trim()).filter(Boolean);
   return lines.length > 1 && lines[0].endsWith(":") ? `${lines[0]} ${lines.at(-1)}` : lines[0] || "";
 }
-function render() {
-  const q = $("#queue");
-  q.replaceChildren();
-  for (const e of state.entries) {
-    const row = document.createElement("div");
-    row.className = "row";
-    const kind = e.info.is_video
-      ? `${e.info.width}×${e.info.height} · ${Math.round(e.info.duration_s)}s`
-      : `${e.info.width}×${e.info.height} · imagen`;
-    const chipClass = { ready: "", working: "working", done: "done", error: "error" }[e.status] || "";
-    const chipText = { ready: "listo", working: Math.round(e.progress * 100) + "%", done: "hecho", error: "error" }[e.status];
-    let after = "";
-    if (e.out_size != null) {
-      const pct = e.size > 0 ? Math.round((e.out_size / e.size) * 100) - 100 : 0;
-      const tag = pct < 0 ? ` (−${-pct}%)` : pct > 0 ? ` (+${pct}%)` : "";
-      after = `<span class="delta ${pct < 0 ? "good" : ""}">${fmtBytes(e.out_size)}${tag}</span>`;
+// One element per entry, kept for as long as the entry is listed: a poll only
+// touches what changed, so the keyboard focus and a half-done click survive it.
+const rows = new Map();
+function makeRow(e) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const [w, h] = e.display;
+  const kind = `${w}×${h} · ` + (e.info.is_video ? `${Math.round(e.info.duration_s)}s` : "imagen");
+  row.innerHTML = `
+    <div><div class="name" title="${esc(e.name)}">${esc(e.name)}</div><div class="meta">${kind}</div></div>
+    <div class="num meta">${fmtBytes(e.size)}</div>
+    <div class="result"></div>
+    <div><span class="chip"></span></div>
+    <div><button class="rowbtn" data-prev="${e.id}" aria-label="Vista previa de ${esc(e.name)}">previa</button></div>`;
+  return row;
+}
+function resultCell(e) {
+  if (e.status === "working") return '<div class="bar"><i></i></div>';
+  if (e.out_size == null) return "";
+  const pct = e.size > 0 ? Math.round((e.out_size / e.size) * 100) - 100 : 0;
+  const tag = pct < 0 ? ` (−${-pct}%)` : pct > 0 ? ` (+${pct}%)` : "";
+  return `<span class="delta ${pct < 0 ? "good" : ""}">${fmtBytes(e.out_size)}${tag}</span>`;
+}
+function updateRow(row, e) {
+  const pct = Math.round(e.progress * 100) + "%";
+  // A retry can fail again between two polls: same status, another reason.
+  const key = [e.status, e.out_size, e.error].join("|");
+  if (row._key !== key) {
+    row._key = key;
+    row.querySelector(".result").innerHTML = resultCell(e);
+    row.querySelector(".chip").className = "chip " + (e.status === "ready" ? "" : e.status);
+    row.querySelector("[data-prev]").hidden = e.status !== "ready";
+    row.querySelector(".errline")?.remove();
+    if (e.error) {
+      const line = document.createElement("div");
+      line.className = "errline";
+      line.textContent = errorLine(e.error);
+      row.appendChild(line);
     }
-    row.innerHTML = `
-      <div><div class="name" title="${esc(e.name)}">${esc(e.name)}</div><div class="meta">${kind}</div></div>
-      <div class="num meta">${fmtBytes(e.size)}</div>
-      <div>${e.status === "working" ? '<div class="bar"><i style="width:' + Math.round(e.progress * 100) + '%"></i></div>' : (after || "")}</div>
-      <div><span class="chip ${chipClass}">${chipText}</span></div>
-      <div>${e.status === "ready" ? '<button class="rowbtn" data-prev="' + e.id + '">previa</button>' : ""}</div>
-      ${e.error ? '<div class="errline">' + esc(errorLine(e.error)) + "</div>" : ""}`;
-    q.appendChild(row);
   }
-  q.querySelectorAll("[data-prev]").forEach((b) =>
-    b.addEventListener("click", () => showPreview(+b.dataset.prev)));
+  const text = { ready: "listo", working: pct, done: "hecho", error: "error" }[e.status];
+  const chip = row.querySelector(".chip");
+  if (chip.textContent !== text) {
+    chip.textContent = text;
+    if (e.status === "working") row.querySelector(".bar i").style.width = pct;
+  }
+}
+function render() {
+  const listed = new Set(state.entries.map((e) => e.id));
+  for (const [id, row] of rows) if (!listed.has(id)) { row.remove(); rows.delete(id); }
+  // The server only ever appends, so new rows always go at the end.
+  for (const e of state.entries) {
+    if (!rows.has(e.id)) {
+      rows.set(e.id, makeRow(e));
+      $("#queue").appendChild(rows.get(e.id));
+    }
+    updateRow(rows.get(e.id), e);
+  }
 
-  const ready = state.entries.filter((e) => e.status === "ready").length;
-  const failed = state.entries.filter((e) => e.status === "error").length;
-  const done = state.entries.filter((e) => e.status === "done").length;
+  const count = (status) => state.entries.filter((e) => e.status === status).length;
+  const ready = count("ready"), failed = count("error"), done = count("done");
   const total = state.entries.length;
-  $("#summary").textContent = total
-    ? `${total} archivo${total > 1 ? "s" : ""} · ${ready} por convertir · ${done} listos` + (failed ? ` · ${failed} con error` : "")
-    : "";
+  const summary = [
+    state.uploading ? `Subiendo: ${state.uploaded} de ${state.uploading}` : "",
+    total ? `${total} archivo${total > 1 ? "s" : ""} · ${ready} por convertir · ${done} listos` : "",
+    failed ? `${failed} con error` : "",
+  ].filter(Boolean).join(" · ");
+  // Only on a change: writing the same text again is announced again.
+  if ($("#summary").textContent !== summary) $("#summary").textContent = summary;
   // A failed file can be tried again, with other settings or another folder.
   $("#convert").disabled = state.converting || ready + failed === 0;
   $("#convert").textContent = state.converting ? "Convirtiendo…"
     : ready === 0 && failed > 0 ? "Reintentar" : "Convertir todo";
+  $("#clear").disabled = state.converting || total === 0;
 }
+$("#queue").addEventListener("click", (e) => {
+  const button = e.target.closest("[data-prev]");
+  if (button) showPreview(+button.dataset.prev);
+});
 
-async function refresh() {
+async function loadState() {
+  let s;
   try {
-    const s = await api("/api/state");
-    state.entries = s.entries;
-    state.converting = s.converting;
-    applyFfmpegState(s);
-    if (!$("#outdir").value) $("#outdir").value = s.out_dir;
-    if (!refresh._init) { panelFromSettings(s.settings); $("#jobsn").value = s.jobs; refresh._init = true; }
-    render();
-    const busy = s.converting || (s.setup && s.setup.installing);
-    if (busy && !pollTimer) pollTimer = setInterval(refresh, 700);
-    if (!busy && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  } catch (e) { /* server going away */ }
+    s = await api("/api/state");
+  } catch (e) {
+    $("#ffstatus").textContent = "resizer se cerró";
+    $("#ffstatus").classList.add("bad");
+    return;
+  }
+  state.entries = s.entries;
+  state.converting = s.converting;
+  applyFfmpegState(s);
+  if (!$("#outdir").value) $("#outdir").value = s.out_dir;
+  if (!loadState._init) { panelFromSettings(s.settings); $("#jobsn").value = s.jobs; loadState._init = true; }
+  render();
+  const busy = s.converting || (s.setup && s.setup.installing);
+  if (busy && !pollTimer) pollTimer = setInterval(refresh, 700);
+  if (!busy && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+// One request at a time, so an old answer never lands after a newer one. A
+// call made meanwhile asks for one more round and waits for it.
+let refreshing = null, refreshAgain = false;
+function refresh() {
+  refreshAgain = true;
+  refreshing ??= (async () => {
+    while (refreshAgain) { refreshAgain = false; await loadState(); }
+  })().finally(() => { refreshing = null; });
+  return refreshing;
 }
 
 /* ---------- ffmpeg setup ---------- */
@@ -616,6 +693,7 @@ function applyFfmpegState(s) {
   if (!s.ffmpeg_ready && !$("#setup").classList.contains("open")) openSetup();
   if (s.ffmpeg_ready && $("#setup").classList.contains("open")) {
     $("#setup").classList.remove("open");
+    setBackgroundInert(false);
     toast("ffmpeg quedó instalado. ¡Ya puedes convertir!");
   }
 
@@ -638,8 +716,14 @@ function applyFfmpegState(s) {
     : "";
 }
 
+/** While a dialog covers the page, the keyboard stays inside it. */
+function setBackgroundInert(on) {
+  document.querySelectorAll("header, main").forEach((el) => { el.inert = on; });
+}
+
 async function openSetup() {
   $("#setup").classList.add("open");
+  setBackgroundInert(true);
   // Guard on the fetch, not on the screen being open: a failed load must be
   // retried on the next poll instead of leaving an empty screen forever.
   if (openSetup._loaded || openSetup._loading) return;
@@ -693,25 +777,39 @@ $("#doinstall").addEventListener("click", async () => {
 
 /* ---------- adding files ---------- */
 async function uploadFile(file) {
-  try {
-    await fetch("/api/upload", {
-      method: "POST",
-      headers: { "X-Filename": encodeURIComponent(file.name), "X-Resizer-Token": TOKEN },
-      body: file,
-    }).then(async (r) => { if (!r.ok) throw new Error((await r.json()).error || "upload"); });
-  } catch (e) { toast(`${file.name}: ${e.message}`); }
+  const r = await fetch("/api/upload", {
+    method: "POST",
+    headers: { "X-Filename": encodeURIComponent(file.name), "X-Resizer-Token": TOKEN },
+    body: file,
+  }).catch(() => { throw new Error("la subida se cortó."); });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Error " + r.status);
 }
+/** Names for a message: the first few, so it stays readable. */
+const some = (names) => names.slice(0, 3).join(", ") + (names.length > 3 ? "…" : "");
 async function addFiles(files) {
   const media = [...files].filter((f) => /\.(mp4|mov|m4v|mkv|webm|avi|gif|mts|wmv|jpe?g|png|webp|bmp|tiff?|heic)$/i.test(f.name));
   if (!media.length) { toast("Ninguno de esos archivos es imagen o video."); return; }
   toast(`Subiendo ${media.length} archivo${media.length > 1 ? "s" : ""}…`);
+  state.uploading += media.length;
+  render();
   // A few at a time so the UI stays responsive.
   const queue = [...media];
+  const failed = [];
   const workers = Array.from({ length: 3 }, async () => {
-    while (queue.length) { await uploadFile(queue.shift()); await refresh(); }
+    while (queue.length) {
+      const file = queue.shift();
+      try { await uploadFile(file); } catch (e) { failed.push({ name: file.name, why: e.message }); }
+      state.uploaded++;
+      await refresh();
+    }
   });
   await Promise.all(workers);
-  refresh();
+  // Files dropped meanwhile share the count: it ends with the last of them.
+  if (state.uploaded === state.uploading) state.uploaded = state.uploading = 0;
+  render();
+  // Together, or each failure would cover the one before.
+  if (failed.length === 1) toast(`${failed[0].name}: ${failed[0].why}`, 8000);
+  if (failed.length > 1) toast(`No pude agregar ${failed.length} archivos: ${some(failed.map((f) => f.name))}`, 8000);
 }
 function walkEntry(entry, out) {
   return new Promise((resolve) => {
@@ -729,12 +827,20 @@ function walkEntry(entry, out) {
 }
 const drop = $("#drop");
 drop.addEventListener("click", () => $("#picker").click());
-drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") $("#picker").click(); });
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#picker").click(); } });
 $("#picker").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
-["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
-["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove("over")));
-drop.addEventListener("drop", async (e) => {
+// Files dropped next to the box count too. Left alone, the browser opens them
+// itself or ignores them.
+const hasFiles = (e) => e.dataTransfer.types.includes("Files");
+["dragover", "dragenter"].forEach((ev) => document.addEventListener(ev, (e) => {
+  if (hasFiles(e)) { e.preventDefault(); drop.classList.add("over"); }
+}));
+document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) drop.classList.remove("over"); });
+document.addEventListener("drop", async (e) => {
+  if (!hasFiles(e)) return;
   e.preventDefault();
+  drop.classList.remove("over");
+  if (!state.ffmpegReady) return;
   const items = [...(e.dataTransfer.items || [])];
   const dropped = [...e.dataTransfer.files];
   const files = [];
@@ -747,18 +853,31 @@ drop.addEventListener("drop", async (e) => {
   addFiles(files.length ? files : dropped);
 });
 
-$("#addfolder").addEventListener("click", async () => {
+async function addFolder() {
   const path = $("#folderpath").value.trim();
   if (!path) { toast("Pega primero la ruta de la carpeta."); return; }
+  const button = $("#addfolder");
+  if (button.disabled) return;
+  button.disabled = true;
+  button.textContent = "Leyendo…";
   try {
     const r = await api("/api/folder", { path, recursive: $("#recursive").checked });
     const bad = r.unreadable;
-    toast(`Agregué ${r.added} archivo${r.added === 1 ? "" : "s"} de la carpeta.` +
-      (bad.length ? ` No pude leer ${bad.length}: ${bad.slice(0, 3).join(", ")}${bad.length > 3 ? "…" : ""}` : ""),
+    toast((r.added || bad.length
+      ? `Agregué ${r.added} archivo${r.added === 1 ? "" : "s"} de la carpeta.`
+      : "Los archivos de esa carpeta ya estaban en la lista.") +
+      (bad.length ? ` No pude leer ${bad.length}: ${some(bad)}` : ""),
       bad.length ? 8000 : undefined);
-    refresh();
-  } catch (e) { toast(e.message); }
-});
+    await refresh();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Agregar";
+  }
+}
+$("#addfolder").addEventListener("click", addFolder);
+$("#folderpath").addEventListener("keydown", (e) => { if (e.key === "Enter") addFolder(); });
 
 /* ---------- preview ---------- */
 /** `mode` is "ab" (paired playback, no controls, no independent loop) or
@@ -768,6 +887,18 @@ function mediaTag(src, isVideo, mode) {
   return mode === "ab"
     ? `<video src="${src}" autoplay muted playsinline preload="auto"></video>`
     : `<video src="${src}" autoplay muted loop playsinline controls preload="metadata"></video>`;
+}
+
+/** Browsers cannot show every format ffmpeg reads (tif, heic, avi, HEVC in
+ *  some of them). Say so, or the original looks like an empty file. */
+function mountOriginal(box, p, mode) {
+  box.innerHTML = mediaTag(p.origSrc, p.isVideo, mode);
+  const original = box.firstElementChild;
+  original.addEventListener("error", () => {
+    // Too late if the preview was closed or changed meanwhile.
+    if (original.parentElement !== box) return;
+    box.innerHTML = '<div class="nomedia">Este navegador no puede mostrar el original en su formato. El resultado sí se ve.</div>';
+  });
 }
 
 /** Keep the two A/B clips showing the same moment. The result is only the
@@ -798,6 +929,7 @@ function setSplit(pct) {
   const clamped = Math.max(0, Math.min(100, pct));
   $("#abbox").style.setProperty("--split", clamped + "%");
   $("#abbox").dataset.split = clamped.toFixed(1);
+  $("#abbox").setAttribute("aria-valuenow", Math.round(clamped));
 }
 
 function initABDrag() {
@@ -817,7 +949,6 @@ function initABDrag() {
   box.addEventListener("pointermove", (e) => { if (dragging) move(e.clientX); });
   ["pointerup", "pointercancel"].forEach((ev) =>
     box.addEventListener(ev, () => { dragging = false; }));
-  box.tabIndex = 0;
   box.addEventListener("keydown", (e) => {
     const cur = parseFloat(box.dataset.split || "50");
     if (e.key === "ArrowLeft") { setSplit(cur - 4); e.preventDefault(); }
@@ -846,16 +977,16 @@ function mountPreviewMedia(mode) {
   if (ab) {
     $("#origbox").replaceChildren();
     $("#prevbox").replaceChildren();
-    if (!$("#ablayerA").querySelector("video, img")) {
-      $("#ablayerA").innerHTML = mediaTag(p.origSrc, p.isVideo, "ab");
+    if (!$("#ablayerB").querySelector("video, img")) {
+      mountOriginal($("#ablayerA"), p, "ab");
       $("#ablayerB").innerHTML = mediaTag(p.prevSrc, p.isVideo, "ab");
       if (p.isVideo) syncAB();
     }
   } else {
     $("#ablayerA").replaceChildren();
     $("#ablayerB").replaceChildren();
-    if (!$("#origbox").querySelector("video, img")) {
-      $("#origbox").innerHTML = mediaTag(p.origSrc, p.isVideo, "side");
+    if (!$("#prevbox").querySelector("video, img")) {
+      mountOriginal($("#origbox"), p, "side");
       $("#prevbox").innerHTML = mediaTag(p.prevSrc, p.isVideo, "side");
     }
   }
@@ -881,6 +1012,7 @@ async function showPreview(id) {
     $("#toast").style.display = "none";
     const isVideo = entry.info.is_video;
     state.preview = {
+      id,
       isVideo,
       origSrc: `/file/${id}/original`,
       prevSrc: p.url + "?t=" + Date.now(),
@@ -894,16 +1026,18 @@ async function showPreview(id) {
     setSplit(50);
     initABDrag();
 
-    $("#origmeta").textContent = `${entry.info.width}×${entry.info.height} · ${fmtBytes(entry.size)}`;
+    const original = entry.display.join("×");
+    $("#origmeta").textContent = `${original} · ${fmtBytes(entry.size)}`;
     $("#prevmeta").textContent = `${p.width}×${p.height} · ~${fmtBytes(p.est_bytes)}`;
-    $("#prevtitle").textContent = `${entry.name} · ${entry.info.width}×${entry.info.height} → ${p.width}×${p.height}`;
+    $("#prevtitle").textContent = `${entry.name} · ${original} → ${p.width}×${p.height}`;
     $("#estline").textContent = isVideo
       ? `Peso final estimado: ${fmtBytes(p.est_bytes)} (original: ${fmtBytes(entry.size)}). La previa son los primeros segundos; la conversión final comprime un poco mejor.`
       : `Peso final: ${fmtBytes(p.est_bytes)} (original: ${fmtBytes(entry.size)}).`;
 
     setPreviewMode(state.previewMode || "ab");
     $("#modal").classList.add("open");
-    $("#abbox").focus({ preventScroll: true });
+    setBackgroundInert(true);
+    (state.previewMode === "ab" ? $("#abbox") : $("#closemodal")).focus({ preventScroll: true });
   } catch (e) {
     if (seq !== previewSeq) return;
     previewPending = false;
@@ -916,7 +1050,12 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal
 function closeModal() {
   previewSeq++;
   if (previewPending) { previewPending = false; $("#toast").style.display = "none"; }
-  $("#modal").classList.remove("open");
+  if ($("#modal").classList.contains("open")) {
+    $("#modal").classList.remove("open");
+    setBackgroundInert(!state.ffmpegReady);
+    // Back to where the preview was opened from.
+    rows.get(state.preview.id)?.querySelector("[data-prev]").focus({ preventScroll: true });
+  }
   state.preview = null;
   // Dropping the media elements stops playback and frees the decoders.
   ["#origbox", "#prevbox", "#ablayerA", "#ablayerB"].forEach((sel) =>
@@ -932,6 +1071,9 @@ $("#convert").addEventListener("click", async () => {
   } catch (e) { toast(e.message); }
 });
 $("#clear").addEventListener("click", async () => {
+  // Files taken from a folder are one click away; uploads have to be sent again.
+  const lost = state.entries.filter((e) => e.uploaded && e.status !== "done").length;
+  if (lost && !confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ¿Vaciar la lista?`)) return;
   try { await api("/api/clear", {}); refresh(); } catch (e) { toast(e.message); }
 });
 $("#openout").addEventListener("click", () => api("/api/open-output", {}).catch(() => {}));
