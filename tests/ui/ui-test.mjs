@@ -1,9 +1,9 @@
 /**
  * Browser tests for the parts of the interface that only exist in the page:
  * the ffmpeg setup screen, the enlarged previews, the A/B overlay
- * comparison, the convert / clear / open-output buttons, dropping files, and
- * retrying a batch that failed. Run by CI (see
- * .github/workflows/ci.yml):
+ * comparison, the convert / clear / open-output buttons, dropping files,
+ * retrying a batch that failed, keyboard focus, narrow windows, and originals
+ * the browser cannot show. Run by CI (see .github/workflows/ci.yml):
  *
  *   node tests/ui/ui-test.mjs <path-to-resizer-binary>
  *
@@ -241,6 +241,24 @@ async function testPreviewAndAB(browser) {
     const reopened = await page.waitForSelector('#modal.open', { timeout: 90000 })
       .then(() => true, () => false);
     check('the next preview still opens', reopened);
+
+    // The keyboard stays in the dialog and goes back to where it came from.
+    const reached = [];
+    for (let i = 0; i < 8; i++) {
+      await page.keyboard.press('Tab');
+      reached.push(await page.evaluate(() => {
+        const el = document.activeElement;
+        return el === document.body || el.closest('#modal') ? '' : el.id || el.className;
+      }));
+    }
+    check('Tab never reaches the page behind the preview', reached.every((r) => !r), reached.join(' '));
+    await page.keyboard.press('Escape');
+    const onOpener = () => page.evaluate(() => document.activeElement.matches('[data-prev]'));
+    check('closing gives the focus back to its "previa" button', await onOpener());
+    // The page asks for the state every 4 s and redraws the list.
+    await page.waitForResponse('**/api/state', { timeout: 10000 });
+    await page.waitForTimeout(200);
+    check('the focus survives the next refresh of the list', await onOpener());
   } finally {
     await page.close();
     srv.child.kill();
@@ -368,18 +386,37 @@ async function testDropAndRetry(browser) {
     await page.goto(`http://127.0.0.1:${srv.port}/`, { waitUntil: 'networkidle' });
     const box = await page.locator('#drop').boundingBox();
     const cdp = await page.context().newCDPSession(page);
-    const data = {
-      items: [], files: [join(mediaDir, 'clip.mp4'), photo, session], dragOperationsMask: 1,
+    const dropAt = async (x, y, files) => {
+      const data = { items: [], files, dragOperationsMask: 1 };
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await cdp.send('Input.dispatchDragEvent', { type, x, y, data });
+      }
     };
-    for (const type of ['dragEnter', 'dragOver', 'drop']) {
-      await cdp.send('Input.dispatchDragEvent', {
-        type, x: box.x + box.width / 2, y: box.y + box.height / 2, data,
-      });
-    }
+    await dropAt(box.x + box.width / 2, box.y + box.height / 2,
+      [join(mediaDir, 'clip.mp4'), photo, session]);
     await page.waitForFunction(() => document.querySelectorAll('#queue .row').length === 4,
       null, { timeout: 20000 }).catch(() => {});
     check('every dropped file and folder reaches the list',
       await names() === 'clip.mp4,detalle.jpg,photo.jpg,retrato.jpg', await names());
+
+    // Next to the box, over the settings: the page has to take those too. Both
+    // files are broken, and one message has to name them both.
+    const broken = ['rota-1.jpg', 'rota-2.jpg'].map((n) => join(mediaDir, n));
+    for (const f of broken) writeFileSync(f, 'esto no es una foto');
+    await dropAt(1300, 300, broken);
+    const told = await page.waitForFunction(() =>
+      /rota-1\.jpg/.test(document.querySelector('#toast')?.textContent)
+      && /rota-2\.jpg/.test(document.querySelector('#toast').textContent),
+    null, { timeout: 20000 }).then(() => true, () => false);
+    check('files dropped next to the box are taken, and the unreadable ones named', told,
+      `${page.url()} ${await page.textContent('#toast').catch(() => 'no toast')}`);
+
+    // Emptying the list would throw four uploads away: it asks first.
+    let asked = '';
+    page.once('dialog', (d) => { asked = d.message(); d.dismiss(); });
+    await page.click('#clear');
+    check('clearing uploads that were not converted asks first',
+      /4 archivos/.test(asked) && await page.locator('#queue .row').count() === 4, asked);
 
     // An output folder that cannot exist (its parent is a file): all fail.
     await page.fill('#outdir', join(photo, 'salida'));
@@ -410,6 +447,61 @@ async function testDropAndRetry(browser) {
   }
 }
 
+/* ---------------- test 5: a phone clip, a scan and a narrow window ---------------- */
+// A clip recorded upright (stored on its side with a rotation flag) and a
+// photo in a format no browser shows, in a window with little room.
+async function testAwkwardMedia(browser) {
+  console.log('rotated clip, unsupported original, narrow window, server gone');
+  const srv = await startServer({ withFfmpeg: true });
+  const mediaDir = makeMedia();
+  const clip = join(mediaDir, 'clip.mp4');
+  execFileSync('ffmpeg', ['-y', '-v', 'error', '-display_rotation', '90', '-i', clip,
+    '-c', 'copy', join(mediaDir, 'telefono.mp4')]);
+  execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=900x1600:rate=1:duration=1',
+    '-frames:v', '1', join(mediaDir, 'escaneo.tif')]);
+  const page = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+  try {
+    await page.goto(`http://127.0.0.1:${srv.port}/`, { waitUntil: 'networkidle' });
+    await page.fill('#folderpath', mediaDir);
+    await page.press('#folderpath', 'Enter');
+    await page.waitForFunction(() => document.querySelectorAll('#queue .row').length === 3,
+      null, { timeout: 20000 }).catch(() => {});
+    const rows = await page.$$eval('#queue .row', (rs) => rs.map((r) =>
+      r.querySelector('.name').textContent + ' ' + r.querySelector('.meta').textContent).join(' | '));
+    check('Enter adds the folder, with sizes as the eye sees them',
+      rows === 'clip.mp4 1280×720 · 3s | escaneo.tif 900×1600 · imagen | telefono.mp4 720×1280 · 3s', rows);
+
+    for (const width of [375, 1000, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      const fit = await page.evaluate(() => ({
+        cut: [...document.querySelectorAll('.name')].some((n) => n.scrollWidth > n.clientWidth),
+        overflow: document.documentElement.scrollWidth - innerWidth,
+      }));
+      check(`names are readable and nothing overflows at ${width}px`, !fit.cut && fit.overflow <= 0,
+        JSON.stringify(fit));
+    }
+
+    await page.click('[data-prev][aria-label*="escaneo.tif"]');
+    await page.waitForSelector('#modal.open', { timeout: 90000 });
+    const said = await page.waitForSelector('#ablayerA .nomedia', { timeout: 5000 })
+      .then((n) => n.textContent(), () => '');
+    check('an original the browser cannot show is explained', /no puede mostrar/.test(said), said);
+    check('its result is still shown', await page.evaluate(() =>
+      document.querySelector('#ablayerB img')?.naturalWidth > 0));
+    await page.keyboard.press('Escape');
+
+    srv.child.kill();
+    const told = await page.waitForFunction(() => /se cerró/.test(document.querySelector('#ffstatus').textContent),
+      null, { timeout: 10000 }).then(() => true, () => false);
+    check('the page says so when resizer is closed', told);
+  } finally {
+    await page.close();
+    srv.child.kill();
+    rmSync(srv.home, { recursive: true, force: true });
+    rmSync(mediaDir, { recursive: true, force: true });
+  }
+}
+
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || undefined,
 });
@@ -418,6 +510,7 @@ try {
   await testPreviewAndAB(browser);
   await testConvertButtons(browser);
   await testDropAndRetry(browser);
+  await testAwkwardMedia(browser);
 } finally {
   await browser.close();
 }
