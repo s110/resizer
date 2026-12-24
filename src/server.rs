@@ -2,7 +2,7 @@
 //! interface plus a small JSON API. Files arrive either as browser uploads
 //! (drag & drop) or as server-side folder paths (bulk mode).
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -326,7 +326,13 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
             ok_json(&serde_json::json!({ "ok": true }))
         }
         (Method::Get, p) if p.starts_with("/file/") => {
-            let _ = serve_file(req, ctx, p);
+            // A paused player leaves its response half read for as long as it
+            // stays open. On a thread of its own, it does not take one of the
+            // few that answer everything else.
+            let (ctx, p) = (Arc::clone(ctx), p.to_string());
+            std::thread::spawn(move || {
+                let _ = serve_file(req, &ctx, &p);
+            });
             return;
         }
         _ => err_json(404, "not found"),
@@ -715,6 +721,7 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
     if st.converting {
         return err_json(409, "Espera a que termine la conversión.");
     }
+    remove_previews(&ctx.scratch);
     for e in st.entries.drain(..) {
         if e.uploaded {
             // Uploads live in their own per-id scratch directory.
@@ -724,6 +731,46 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
         }
     }
     ok_json(&serde_json::json!({ "ok": true }))
+}
+
+fn remove_previews(scratch: &Path) {
+    for f in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with("preview-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+/// The byte range a player asks for, as (first, last) inclusive. `None` means
+/// "send the whole file", which is also the right answer to a malformed or
+/// multi-part header; `Some(None)` is a range outside the file.
+fn requested_range(req: &Request, len: u64) -> Option<Option<(u64, u64)>> {
+    let header = req.headers().iter().find(|h| h.field.equiv("Range"))?;
+    let (first, last) = header
+        .value
+        .as_str()
+        .strip_prefix("bytes=")?
+        .split_once('-')?;
+    let range = if first.is_empty() {
+        let n: u64 = last.parse().ok()?;
+        (len.saturating_sub(n), len.checked_sub(1).filter(|_| n > 0))
+    } else {
+        let last = match last {
+            "" => u64::MAX,
+            n => n.parse().ok()?,
+        };
+        let first: u64 = first.parse().ok()?;
+        if last < first {
+            return None;
+        }
+        (first, len.checked_sub(1).map(|end| end.min(last)))
+    };
+    Some(
+        range
+            .1
+            .filter(|end| range.0 <= *end)
+            .map(|end| (range.0, end)),
+    )
 }
 
 /// GET /file/{id}/original  |  /file/{id}/preview/{name}
@@ -756,12 +803,35 @@ fn serve_file(req: Request, ctx: &Arc<Ctx>, path: &str) -> Result<(), std::io::E
 
     match file_path.filter(|p| p.is_file()) {
         Some(p) => {
-            let f = std::fs::File::open(&p)?;
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut f = std::fs::File::open(&p)?;
+            let len = f.metadata()?.len();
+            let header = |k: &str, v: String| Header::from_bytes(k, v).unwrap();
+            let mut headers = vec![
+                header("Content-Type", content_type_for(&p).into()),
+                header("Accept-Ranges", "bytes".into()),
+            ];
+            // Safari plays no video from a server that ignores ranges, and no
+            // browser can seek in one.
+            let (status, first, count) = match requested_range(&req, len) {
+                None => (200, 0, len),
+                Some(Some((first, last))) => {
+                    headers.push(header(
+                        "Content-Range",
+                        format!("bytes {first}-{last}/{len}"),
+                    ));
+                    (206, first, last - first + 1)
+                }
+                Some(None) => {
+                    headers.push(header("Content-Range", format!("bytes */{len}")));
+                    (416, 0, 0)
+                }
+            };
+            f.seek(SeekFrom::Start(first))?;
+            let body = f.take(count);
             req.respond(
-                Response::from_file(f)
-                    .with_header(Header::from_bytes("Content-Type", content_type_for(&p)).unwrap())
-                    .with_header(Header::from_bytes("Content-Length", len.to_string()).unwrap()),
+                // Chunked transfer would hide the length from the player.
+                Response::new(status.into(), headers, body, Some(count as usize), None)
+                    .with_chunked_threshold(usize::MAX),
             )
         }
         None => req.respond(Response::from_string("not found").with_status_code(404)),
