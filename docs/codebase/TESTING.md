@@ -65,7 +65,7 @@ No hay herramienta de cobertura configurada.
   medir (p. ej. `cargo llvm-cov`).
 - CI (`.github/workflows/ci.yml`): fmt + clippy `-D warnings`; `cargo test
   --all-targets` con ffmpeg instalado en ubuntu-latest, windows-latest y
-  macos-14 (Apple Silicon); tests de UI en ubuntu con Chromium pineado.
+  macos-15 (Apple Silicon); tests de UI en ubuntu con Chromium pineado.
 - Huecos conocidos:
   - `src/server.rs` solo tiene unitarios de helpers (`urldecode`,
     `content_type_for`, `default_out_dir`); los endpoints con ffmpeg presente
