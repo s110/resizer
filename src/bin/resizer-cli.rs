@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use clap::{Parser, Subcommand};
 
 use resizer::plan::{ImageFormat, Settings};
+use resizer::scratch::Scratch;
 use resizer::{ffmpeg, install, jobs, server};
 
 #[derive(Parser)]
@@ -264,8 +265,7 @@ fn run_convert(
         return Err("no images or videos found in the given inputs".into());
     }
     let njobs = njobs.unwrap_or_else(jobs::default_jobs);
-    let scratch = std::env::temp_dir().join(format!("resizer-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| format!("scratch dir: {e}"))?;
+    let scratch = Scratch::create("cli")?;
 
     println!(
         "converting {} file(s) -> {}  ({} at a time)",
@@ -290,7 +290,7 @@ fn run_convert(
         files.clone(),
         &out_dir,
         &settings,
-        &scratch,
+        scratch.path(),
         njobs,
         |idx, frac, done| {
             if let Some(item) = done {
@@ -325,8 +325,6 @@ fn run_convert(
             }
         },
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 
     let ok = results.iter().filter(|r| r.result.is_ok()).count();
     let failed = results.len() - ok;

@@ -7,6 +7,7 @@ pub mod ffmpeg;
 pub mod install;
 pub mod jobs;
 pub mod plan;
+pub mod scratch;
 pub mod server;
 
 /// Extension trait so every child process we spawn stays invisible on

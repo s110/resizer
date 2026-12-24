@@ -12,6 +12,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::ffmpeg::{self, Tools};
 use crate::plan::{MediaInfo, Settings};
+use crate::scratch::Scratch;
 use crate::{install, jobs, NoWindow};
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -59,7 +60,7 @@ struct Ctx {
     /// Progress log of an in-flight ffmpeg installation.
     setup: Mutex<SetupState>,
     state: Mutex<AppState>,
-    scratch: PathBuf,
+    scratch: Scratch,
     next_id: AtomicU64,
     /// Per-run secret embedded in the served page; state-changing requests
     /// must echo it back, which blocks blind cross-site POSTs from web pages.
@@ -210,8 +211,7 @@ fn content_type_for(path: &Path) -> &'static str {
 /// Run the GUI server; blocks forever. Prints the URL and opens the browser.
 /// `tools` may be None: the interface then shows the ffmpeg setup screen.
 pub fn run(tools: Option<Tools>, port: u16, no_browser: bool) -> Result<(), String> {
-    let scratch = std::env::temp_dir().join(format!("resizer-gui-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| format!("scratch dir: {e}"))?;
+    let scratch = Scratch::create("gui")?;
 
     let server = Server::http(("127.0.0.1", port))
         .map_err(|e| format!("could not bind 127.0.0.1:{port}: {e}"))?;
@@ -469,7 +469,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
     // Per-id directory so the temp copy keeps its original filename — output
     // names are derived from it ("clip.mp4" -> "clip-web.mp4").
-    let tmp_dir = ctx.scratch.join(format!("in-{id}"));
+    let tmp_dir = ctx.scratch.path().join(format!("in-{id}"));
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         return err_json(500, &format!("temp dir: {e}"));
     }
@@ -631,7 +631,7 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
         };
         (e.path.clone(), e.info.clone(), st.settings.clone())
     };
-    match jobs::make_preview(&tools, &path, &info, &settings, &ctx.scratch, id) {
+    match jobs::make_preview(&tools, &path, &info, &settings, ctx.scratch.path(), id) {
         Ok(p) => ok_json(&serde_json::json!({
             "url": format!(
                 "/file/{id}/preview/{}",
@@ -688,7 +688,7 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
             inputs,
             &out_dir,
             &settings,
-            &ctx2.scratch,
+            ctx2.scratch.path(),
             njobs,
             |idx, frac, done| {
                 let mut st = ctx2.state.lock().unwrap();
@@ -721,7 +721,7 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
     if st.converting {
         return err_json(409, "Espera a que termine la conversión.");
     }
-    remove_previews(&ctx.scratch);
+    remove_previews(ctx.scratch.path());
     for e in st.entries.drain(..) {
         if e.uploaded {
             // Uploads live in their own per-id scratch directory.
@@ -793,7 +793,7 @@ fn serve_file(req: Request, ctx: &Arc<Ctx>, path: &str) -> Result<(), std::io::E
             let name = parts.get(3).copied().unwrap_or("");
             let expected_prefix = format!("preview-{id}.");
             if name.starts_with(&expected_prefix) && !name.contains("..") {
-                Some(ctx.scratch.join(name))
+                Some(ctx.scratch.path().join(name))
             } else {
                 None
             }
