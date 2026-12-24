@@ -43,6 +43,8 @@ ni secretos. Las defensas existentes son deliberadas y están testeadas.
 | Lock global del estado en cada tick de progreso del bulk | `src/server.rs::api_convert` (callback con `ctx.state.lock()`) | Ninguno a escala actual (ticks poco frecuentes) | Contención con cientos de archivos | Canal + un solo hilo que aplique actualizaciones |
 | Dos pasadas duplican el tiempo de encode cuando hay `max_mb` | `src/ffmpeg.rs::video_commands` | Conversión ~2× más lenta que CRF | Es el trade-off elegido para clavar el presupuesto | Ninguna; documentado |
 | Paralelismo por defecto: mitad de cores, 1–8 | `src/jobs.rs::default_jobs`; GUI permite 1–16 (`api_settings`) | — | ffmpeg ya usa varios hilos por proceso; >8 jobs puede sobresuscribir | Mantener el clamp |
+| Fotos que no caben en el peso máximo | `src/jobs.rs::lower_quality` escribe hasta 6 calidades en una llamada | Unos 80 MB más de pico por ffmpeg con una foto de 24 MP | Lotes de fotos enormes con muchos jobs | Ninguna: a cambio, la foto se decodifica 3 veces en lugar de 9 |
+| Las previas se acumulan en el scratch | `src/jobs.rs::make_preview` (un archivo por petición) | Ninguno a escala actual (cerca de 1 MB cada una) | Bajo: "Vaciar lista" y el siguiente arranque las borran | Borrar la anterior de la misma entrada |
 | Uploads del navegador copian el archivo a temp (hasta 4 GB) | `src/server.rs::api_upload` (`MAX_UPLOAD`) | Doble uso de disco para archivos enormes | Bajo (streaming a disco, no a memoria) | Preferir el modo carpeta para lotes pesados |
 
 ## 5) Fragile/High-Churn Areas
