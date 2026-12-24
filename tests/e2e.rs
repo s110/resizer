@@ -153,7 +153,10 @@ fn a_photo_no_quality_can_fit_shrinks_and_a_missing_input_is_an_error() {
     let size = std::fs::metadata(&out).unwrap().len();
     assert!(size <= 52_428, "over the 0.05 MB cap: {size} bytes");
     let (w, h, _) = probe_dims(&out);
-    assert!(h < 1200 && h >= 100, "should shrink the frame, got {w}x{h}");
+    assert!(
+        (100..1200).contains(&h),
+        "should shrink the frame, got {w}x{h}"
+    );
     assert!(
         (w as f64 / h as f64 - 0.8).abs() <= 2.0 / h as f64,
         "hover ratio lost: {w}x{h}"

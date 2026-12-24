@@ -167,6 +167,46 @@ fn file_arg(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// True when ffmpeg would take this path for an image sequence: exactly one
+/// `%d` (or `%05d`, or the `%20d` of a URL-escaped "foto%20dia.jpg") and no
+/// other escape than `%%`.
+fn is_sequence_pattern(path: &str) -> bool {
+    let mut numbers = 0;
+    let mut rest = path;
+    while let Some(at) = rest.find('%') {
+        let after = rest[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+        match after.chars().next() {
+            Some('d') => numbers += 1,
+            Some('%') => {}
+            _ => return false,
+        }
+        rest = &after[1..];
+    }
+    numbers == 1
+}
+
+/// Input options that make ffmpeg and ffprobe open `path` itself when its
+/// name looks like a sequence. Versions before 8.1 only look for the numbered
+/// files. Empty for every other name, so the content decides the format.
+fn literal_input(path: &Path) -> &'static [&'static str] {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !is_sequence_pattern(&file_arg(path).to_string_lossy()) {
+        return &[];
+    }
+    match ext.as_str() {
+        "gif" => &["-f", "gif"],
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" => {
+            &["-f", "image2", "-pattern_type", "none"]
+        }
+        // Only image formats have sequences.
+        _ => &[],
+    }
+}
+
 /// Probe a media file with ffprobe (JSON output).
 pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
     let out = Command::new(&tools.ffprobe)
@@ -178,6 +218,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
             "-show_streams",
             "-show_format",
         ])
+        .args(literal_input(path))
         .arg(file_arg(path))
         .no_window()
         .output()
@@ -475,12 +516,9 @@ fn base_video_args(
     x264_preset: &str,
     trim_s: Option<f64>,
 ) -> Vec<String> {
-    let mut a: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-y".into(),
-        "-i".into(),
-        file_arg(input).display().to_string(),
-    ];
+    let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into()];
+    a.extend(literal_input(input).iter().map(|o| o.to_string()));
+    a.extend(["-i".into(), file_arg(input).display().to_string()]);
     if let Some(t) = trim_s {
         a.extend(["-t".into(), format!("{t}")]);
     }
@@ -612,10 +650,9 @@ pub fn image_command(
     // not rotate it again, and the output must not carry the orientation
     // forward or viewers would rotate it a second time (ffmpeg 8 writes it
     // into PNG eXIf). Only the display matrix is dropped: ICC profiles stay.
-    let mut a: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-y".into(),
-        "-noautorotate".into(),
+    let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-noautorotate".into()];
+    a.extend(literal_input(input).iter().map(|o| o.to_string()));
+    a.extend([
         "-i".into(),
         file_arg(input).display().to_string(),
         "-vf".into(),
@@ -626,7 +663,7 @@ pub fn image_command(
         "-frames:v".into(),
         "1".into(),
         "-an".into(),
-    ];
+    ]);
     if is_webp {
         a.extend([
             "-c:v".into(),
