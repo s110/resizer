@@ -264,7 +264,7 @@ fn run_convert(
     if files.is_empty() {
         return Err("no images or videos found in the given inputs".into());
     }
-    let njobs = njobs.unwrap_or_else(jobs::default_jobs);
+    let njobs = njobs.unwrap_or_else(jobs::default_jobs).max(1);
     let scratch = Scratch::create("cli")?;
 
     println!(
@@ -296,8 +296,10 @@ fn run_convert(
             if let Some(item) = done {
                 match &item.result {
                     Ok((outp, in_b, out_b)) => {
+                        // Small clips can come out heavier than they went in.
                         let pct = if *in_b > 0 {
-                            format!("-{}%", 100u64.saturating_sub(out_b * 100 / in_b))
+                            let change = *out_b as f64 / *in_b as f64 * 100.0 - 100.0;
+                            format!("{change:+.0}%")
                         } else {
                             String::new()
                         };

@@ -181,13 +181,18 @@ fn open_in_os(path: &Path) {
     } else {
         ("xdg-open", vec![path.display().to_string()])
     };
-    let _ = std::process::Command::new(cmd)
+    let opener = std::process::Command::new(cmd)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .no_window()
         .spawn();
+    // Wait for it on the side: an opener nobody waits for stays in the
+    // process table until this program ends.
+    if let Ok(mut child) = opener {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 pub fn open_browser(url: &str) {
