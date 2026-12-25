@@ -1,10 +1,13 @@
 //! The conversion pipeline for one file, plus a multi-threaded queue that
 //! drives many files in parallel (each worker owns one ffmpeg process).
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::ffmpeg::{self, Tools};
 use crate::plan::{self, EncodePlan, ImageFormat, MediaInfo, RateControl, Settings};
@@ -124,23 +127,36 @@ pub fn output_ext(input: &Path, info: &MediaInfo, s: &Settings) -> String {
 ///
 /// A name counts as taken if a file in `out_dir` already has it, whatever its
 /// extension (the extension is only known after probing), so a re-run never
-/// overwrites earlier results. Names are compared case-insensitively because
-/// macOS and Windows file systems are: `IMG_0001.MOV` and `img_0001.mov`
-/// would otherwise land on the same file there. Returned as bare names
-/// without an extension; `convert_file` adds it and claims the file.
+/// overwrites earlier results. What an interrupted run left under a name does
+/// not count: it is deleted (see `clear_leftover`). Names are compared
+/// case-insensitively because macOS and Windows file systems are:
+/// `IMG_0001.MOV` and `img_0001.mov` would otherwise land on the same file
+/// there. Returned as bare names without an extension; `convert_file` adds it
+/// and claims the file.
 pub fn plan_output_names(out_dir: &Path, inputs: &[PathBuf]) -> Vec<String> {
-    let mut taken: HashSet<String> = std::fs::read_dir(out_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            match name.rsplit_once('.') {
-                Some((base, _)) => base.to_string(),
-                None => name,
+    let mut taken: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for e in std::fs::read_dir(out_dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let base = match name.rsplit_once('.') {
+            Some((base, _)) => base.to_string(),
+            None => name,
+        };
+        taken.entry(base).or_default().push(e.path());
+    }
+    let mut take = |name: &str| match taken.entry(name.to_lowercase()) {
+        Entry::Vacant(free) => {
+            free.insert(Vec::new());
+            true
+        }
+        // Without files, the name belongs to an earlier input of this batch.
+        Entry::Occupied(mut used) => {
+            let free = !used.get().is_empty() && used.get().iter().all(|f| clear_leftover(f));
+            if free {
+                used.insert(Vec::new());
             }
-        })
-        .collect();
+            free
+        }
+    };
     inputs
         .iter()
         .map(|input| {
@@ -153,7 +169,7 @@ pub fn plan_output_names(out_dir: &Path, inputs: &[PathBuf]) -> Vec<String> {
                     1 => format!("{stem}-web"),
                     n => format!("{stem}-web-{n}"),
                 })
-                .find(|name| taken.insert(name.to_lowercase()))
+                .find(|name| take(name))
                 .expect("some suffix is always free")
         })
         .collect()
@@ -162,20 +178,60 @@ pub fn plan_output_names(out_dir: &Path, inputs: &[PathBuf]) -> Vec<String> {
 /// Create `path` only if nothing is there yet. The batch plan already steers
 /// clear of known names; this catches what it cannot see (another resizer
 /// writing to the same folder, names a file system folds together beyond
-/// letter case) and fails loudly instead of overwriting.
-fn claim_output(path: &Path) -> Result<(), String> {
-    std::fs::OpenOptions::new()
+/// letter case) and fails loudly instead of overwriting. The claim stays
+/// locked while the returned file is open: the system releases it however the
+/// process ends, and that tells a live conversion from an interrupted one.
+fn claim_output(path: &Path) -> Result<File, String> {
+    let claim = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map(|_| ())
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => format!(
                 "{} already exists; refusing to overwrite it",
                 path.display()
             ),
             _ => format!("cannot create {}: {e}", path.display()),
-        })
+        })?;
+    // Some network drives have no locks. The conversion works there too, but
+    // what an interrupted one leaves behind is never cleaned.
+    let _ = claim.try_lock();
+    Ok(claim)
+}
+
+/// The side file ffmpeg writes to while `output` is only a claim. It keeps
+/// the real extension last, because ffmpeg picks the format from it.
+fn partial_path(output: &Path) -> PathBuf {
+    let ext = output.extension().unwrap_or_default().to_string_lossy();
+    output.with_extension(format!("part.{ext}"))
+}
+
+/// Delete `file` and its side file if they are the remains of an interrupted
+/// run: an empty claim that no process holds. False when the name stays taken.
+fn clear_leftover(file: &Path) -> bool {
+    let ours = ["mp4", "jpg", "webp", "png"];
+    if !file
+        .extension()
+        .is_some_and(|e| ours.iter().any(|o| e == *o))
+    {
+        return false;
+    }
+    let abandoned = File::open(file).is_ok_and(|claim| {
+        claim.metadata().is_ok_and(|m| {
+            // Another resizer creates its claim an instant before locking it.
+            let settled = m
+                .modified()
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(1)));
+            m.is_file() && m.len() == 0 && settled
+        }) && claim.try_lock().is_ok()
+    });
+    let gone = |p: &Path| match std::fs::remove_file(p) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    // The side file first: on Windows it cannot go while an ffmpeg that
+    // outlived its resizer still writes to it, and then the name is in use.
+    abandoned && gone(&partial_path(file)) && gone(file)
 }
 
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -224,13 +280,12 @@ pub fn convert_file(
     std::fs::create_dir_all(out_dir).map_err(|e| format!("cannot create output dir: {e}"))?;
     let ext = output_ext(input, &info, settings);
     let output = out_dir.join(format!("{out_name}.{ext}"));
-    claim_output(&output)?;
+    let claim = claim_output(&output)?;
     // ffmpeg writes to a side file that is renamed over the claim only once
     // it is complete. If the process dies mid-encode, the final name holds an
-    // empty claim and never a truncated file that looks finished. The side
-    // file keeps the real extension last, because ffmpeg picks the format
-    // from it.
-    let partial = out_dir.join(format!("{out_name}.part.{ext}"));
+    // empty claim and never a truncated file that looks finished, and the
+    // next run that wants the name clears both.
+    let partial = partial_path(&output);
 
     let result = if info.is_video {
         convert_video(
@@ -246,6 +301,9 @@ pub fn convert_file(
         convert_image(tools, input, &partial, &info, settings, scratch).map(|_| on_progress(1.0))
     };
     let out_bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+    // Windows cannot replace an open file. Elsewhere the claim stays locked
+    // until the result is in its place.
+    let _claim = (!cfg!(windows)).then_some(claim);
     let result = result
         .and_then(|()| match out_bytes {
             0 => Err("output file is empty".to_string()),
