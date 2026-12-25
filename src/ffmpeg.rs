@@ -157,7 +157,7 @@ pub fn has_encoder(tools: &Tools, name: &str) -> bool {
 /// iPhones store HEIC photos as a grid of tiles. ffmpeg only joins them
 /// outside a plain `-vf` chain, and ffprobe reports the size of one tile, so
 /// a plan made from it would crop a corner of the photo.
-const HEIC_TILES: &str = "this HEIC photo is stored as a grid of tiles, which resizer cannot \
+pub const HEIC_TILES: &str = "this HEIC photo is stored as a grid of tiles, which resizer cannot \
 convert: export it as jpg or png first";
 
 /// A path as ffmpeg and ffprobe must receive it. They read a bare relative

@@ -532,16 +532,15 @@ function reflectCap() {
     ? "El peso máximo manda: la calidad se calcula sola."
     : "18 = casi sin pérdida · 32 = archivo mínimo.";
 }
+const saveSettings = () => api("/api/settings", {
+  settings: settingsFromPanel(),
+  out_dir: $("#outdir").value,
+  jobs: +$("#jobsn").value || 4,
+});
 let pushTimer = null;
 function pushSettings() {
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => {
-    api("/api/settings", {
-      settings: settingsFromPanel(),
-      out_dir: $("#outdir").value,
-      jobs: +$("#jobsn").value || 4,
-    }).catch((e) => toast(e.message));
-  }, 250);
+  pushTimer = setTimeout(() => saveSettings().catch((e) => toast(e.message)), 250);
 }
 const PRESET_BOX = {
   hover45: [1080, 1350, true, 10],
@@ -665,7 +664,13 @@ async function loadState() {
   state.entries = s.entries;
   state.converting = s.converting;
   applyFfmpegState(s);
-  if (!$("#outdir").value) $("#outdir").value = s.out_dir;
+  // Never while the field is being edited: someone who emptied it to paste
+  // another folder would paste it after the old one.
+  const outdir = $("#outdir");
+  if (!outdir.value && document.activeElement !== outdir) outdir.value = s.out_dir;
+  const webp = $('#imgfmt option[value="webp"]');
+  webp.disabled = !s.webp;
+  webp.textContent = s.webp ? "webp (recomendado)" : "webp (tu ffmpeg no lo incluye)";
   if (!loadState._init) { panelFromSettings(s.settings); $("#jobsn").value = s.jobs; loadState._init = true; }
   render();
   const busy = s.converting || (s.setup && s.setup.installing);
@@ -786,6 +791,12 @@ async function uploadFile(file) {
 }
 /** Names for a message: the first few, so it stays readable. */
 const some = (names) => names.slice(0, 3).join(", ") + (names.length > 3 ? "…" : "");
+/** Files that failed, together with those that failed for the same reason. */
+function reasons(failed) {
+  const byReason = new Map();
+  for (const { name, why } of failed) byReason.set(why, [...(byReason.get(why) || []), name]);
+  return [...byReason].map(([why, names]) => `${some(names)}: ${why}`).join(" ");
+}
 async function addFiles(files) {
   const media = [...files].filter((f) => /\.(mp4|mov|m4v|mkv|webm|avi|gif|mts|wmv|jpe?g|png|webp|bmp|tiff?|heic)$/i.test(f.name));
   if (!media.length) { toast("Ninguno de esos archivos es imagen o video."); return; }
@@ -808,8 +819,7 @@ async function addFiles(files) {
   if (state.uploaded === state.uploading) state.uploaded = state.uploading = 0;
   render();
   // Together, or each failure would cover the one before.
-  if (failed.length === 1) toast(`${failed[0].name}: ${failed[0].why}`, 8000);
-  if (failed.length > 1) toast(`No pude agregar ${failed.length} archivos: ${some(failed.map((f) => f.name))}`, 8000);
+  if (failed.length) toast(`No pude agregar ${failed.length} archivo${failed.length > 1 ? "s" : ""}. ${reasons(failed)}`, 12000);
 }
 function walkEntry(entry, out) {
   return new Promise((resolve) => {
@@ -866,8 +876,8 @@ async function addFolder() {
     toast((r.added || bad.length
       ? `Agregué ${r.added} archivo${r.added === 1 ? "" : "s"} de la carpeta.`
       : "Los archivos de esa carpeta ya estaban en la lista.") +
-      (bad.length ? ` No pude leer ${bad.length}: ${some(bad)}` : ""),
-      bad.length ? 8000 : undefined);
+      (bad.length ? ` No pude leer ${bad.length}. ${reasons(bad)}` : ""),
+      bad.length ? 12000 : undefined);
     await refresh();
   } catch (e) {
     toast(e.message);
@@ -1005,7 +1015,7 @@ async function showPreview(id) {
   previewPending = true;
   toast("Generando vista previa…", 15000);
   try {
-    await api("/api/settings", { settings: settingsFromPanel(), out_dir: $("#outdir").value, jobs: +$("#jobsn").value || 4 });
+    await saveSettings();
     const p = await api("/api/preview", { id });
     if (seq !== previewSeq) return;
     previewPending = false;
@@ -1065,7 +1075,7 @@ function closeModal() {
 /* ---------- actions ---------- */
 $("#convert").addEventListener("click", async () => {
   try {
-    await api("/api/settings", { settings: settingsFromPanel(), out_dir: $("#outdir").value, jobs: +$("#jobsn").value || 4 });
+    await saveSettings();
     await api("/api/convert", {});
     refresh();
   } catch (e) { toast(e.message); }
@@ -1076,7 +1086,10 @@ $("#clear").addEventListener("click", async () => {
   if (lost && !confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ¿Vaciar la lista?`)) return;
   try { await api("/api/clear", {}); refresh(); } catch (e) { toast(e.message); }
 });
-$("#openout").addEventListener("click", () => api("/api/open-output", {}).catch(() => {}));
+$("#openout").addEventListener("click", async () => {
+  // A folder typed a moment ago may not have been sent yet.
+  try { await saveSettings(); await api("/api/open-output", {}); } catch (e) { toast(e.message, 8000); }
+});
 
 /* ---------- boot ---------- */
 refresh();

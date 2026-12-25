@@ -365,12 +365,7 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
         }
         (Method::Post, "/api/convert") => api_convert(ctx),
         (Method::Post, "/api/clear") => api_clear(ctx),
-        (Method::Post, "/api/open-output") => {
-            let dir = ctx.state.lock().unwrap().out_dir.clone();
-            let _ = std::fs::create_dir_all(&dir);
-            open_in_os(&dir);
-            ok_json(&serde_json::json!({ "ok": true }))
-        }
+        (Method::Post, "/api/open-output") => api_open_output(ctx),
         (Method::Get, p) if p.starts_with("/file/") => {
             // A paused player leaves its response half read for as long as it
             // stays open. On a thread of its own, it does not take one of the
@@ -418,7 +413,34 @@ fn tools_of(ctx: &Ctx) -> Option<Tools> {
 
 const NEED_FFMPEG: &str = "ffmpeg todavía no está instalado.";
 
+/// Why a file cannot join the list, for the page. ffprobe's own words are in
+/// English and carry the path of the temp copy, which would also keep files
+/// that fail for the same reason from being told together.
+fn unreadable(error: &str) -> String {
+    match error {
+        ffmpeg::HEIC_TILES => {
+            "resizer todavía no convierte HEIC en mosaico; hay que exportar a jpg o png antes."
+                .into()
+        }
+        e if e.starts_with("failed to run") => e.into(),
+        _ => "contenido dañado, o que no es imagen ni video.".into(),
+    }
+}
+
+/// A conversion error for the page: the one that tells the user what to
+/// choose goes in Spanish, the rest are technical.
+fn conversion_error(error: &str) -> String {
+    match error {
+        ffmpeg::NO_WEBP_ENCODER => "Tu ffmpeg no puede escribir webp (no incluye libwebp): elige \
+             jpg o png, o instala un ffmpeg que lo incluya."
+            .into(),
+        e => e.into(),
+    }
+}
+
 fn api_state(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
+    // Before taking the lock: the first time, this runs ffmpeg.
+    let webp = tools_of(ctx).is_none_or(|t| ffmpeg::has_encoder(&t, "libwebp"));
     let st = ctx.state.lock().unwrap();
     let setup = ctx.setup.lock().unwrap();
     ok_json(&serde_json::json!({
@@ -428,6 +450,7 @@ fn api_state(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
         "jobs": st.jobs,
         "converting": st.converting,
         "ffmpeg_ready": ctx.tools.lock().unwrap().is_some(),
+        "webp": webp,
         "setup": {
             "installing": setup.installing,
             "steps": setup.steps,
@@ -578,7 +601,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
             st.entries.push(entry);
             ok_json(&serde_json::json!({ "id": id }))
         }
-        Err(e) => reject(415, &format!("No pude leer ese archivo: {e}")),
+        Err(e) => reject(415, &unreadable(&e)),
     }
 }
 
@@ -610,7 +633,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     };
     let new: Vec<PathBuf> = found.into_iter().filter(|f| !listed.contains(f)).collect();
     let mut added = 0;
-    let mut unreadable: Vec<String> = Vec::new();
+    let mut rejected = Vec::new();
     // In batches, so a large folder shows up in the list as it is read.
     for batch in new.chunks(32) {
         let probed = jobs::probe_all(&tools, batch, jobs::default_jobs());
@@ -624,7 +647,9 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
                 .unwrap_or("archivo")
                 .to_string();
             match info {
-                Err(_) => unreadable.push(name),
+                Err(e) => {
+                    rejected.push(serde_json::json!({ "name": name, "why": unreadable(&e) }));
+                }
                 Ok(info) if !listed.contains(f) => {
                     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
                     st.entries
@@ -635,7 +660,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
             }
         }
     }
-    ok_json(&serde_json::json!({ "added": added, "unreadable": unreadable }))
+    ok_json(&serde_json::json!({ "added": added, "unreadable": rejected }))
 }
 
 fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -696,7 +721,7 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
             "width": p.width,
             "height": p.height,
         })),
-        Err(e) => err_json(500, &e),
+        Err(e) => err_json(500, &conversion_error(&e)),
     }
 }
 
@@ -763,7 +788,7 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
                             }
                             Err(msg) => {
                                 e.status = Status::Error;
-                                e.error = Some(msg.clone());
+                                e.error = Some(conversion_error(msg));
                             }
                         }
                     }
@@ -789,6 +814,18 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
             }
         }
     }
+    ok_json(&serde_json::json!({ "ok": true }))
+}
+
+fn api_open_output(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
+    let dir = ctx.state.lock().unwrap().out_dir.clone();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return err_json(
+            400,
+            &format!("No pude crear la carpeta {}: {e}", dir.display()),
+        );
+    }
+    open_in_os(&dir);
     ok_json(&serde_json::json!({ "ok": true }))
 }
 
