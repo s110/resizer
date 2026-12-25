@@ -312,8 +312,13 @@ fn run_convert(
                         );
                     }
                     Err(e) => {
-                        let first = e.lines().last().unwrap_or("failed");
-                        println!("  FAIL  {}  ({first})", names[idx]);
+                        // ffmpeg's log starts with the cause and goes on with
+                        // everything that failed because of it.
+                        let why = match e.strip_prefix("ffmpeg failed:\n") {
+                            Some(log) => log.lines().next(),
+                            None => e.lines().last(),
+                        };
+                        println!("  FAIL  {}  ({})", names[idx], why.unwrap_or("failed"));
                     }
                 }
             } else {

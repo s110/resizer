@@ -157,7 +157,7 @@ pub fn has_encoder(tools: &Tools, name: &str) -> bool {
 /// iPhones store HEIC photos as a grid of tiles. ffmpeg only joins them
 /// outside a plain `-vf` chain, and ffprobe reports the size of one tile, so
 /// a plan made from it would crop a corner of the photo.
-const HEIC_TILES: &str = "this HEIC photo is stored as a grid of tiles, which resizer cannot \
+pub const HEIC_TILES: &str = "this HEIC photo is stored as a grid of tiles, which resizer cannot \
 convert: export it as jpg or png first";
 
 /// A path as ffmpeg and ffprobe must receive it. They read a bare relative
@@ -509,6 +509,16 @@ fn parse_rate(s: &str) -> Option<f64> {
     }
 }
 
+/// What every encode starts with. Only errors are logged, so the first line of
+/// a failure is its cause: at the default level the cause sits between the
+/// description of the streams and a "Conversion failed!" that says nothing.
+/// Progress does not depend on the log, it comes through `-progress`.
+fn global_args() -> Vec<String> {
+    ["-hide_banner", "-loglevel", "error", "-y"]
+        .map(String::from)
+        .to_vec()
+}
+
 /// Common video-encode arguments (input through codecs), shared by both passes.
 fn base_video_args(
     input: &Path,
@@ -516,7 +526,7 @@ fn base_video_args(
     x264_preset: &str,
     trim_s: Option<f64>,
 ) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into()];
+    let mut a = global_args();
     a.extend(literal_input(input).iter().map(|o| o.to_string()));
     a.extend(["-i".into(), file_arg(input).display().to_string()]);
     if let Some(t) = trim_s {
@@ -640,7 +650,8 @@ pub fn video_commands(
 /// Build the ffmpeg invocation that encodes one image to each of `outputs`,
 /// as (quality, file). Decoding a photo costs far more than writing it at web
 /// size, so several qualities in one call cost little more than one.
-/// Quality is in the target encoder's own scale (see plan::image_quality_ladder).
+/// Quality is in the target encoder's own scale (see plan::image_quality_ladder);
+/// for PNG it is the zlib level.
 pub fn image_command(
     input: &Path,
     outputs: &[(u32, &Path)],
@@ -651,7 +662,8 @@ pub fn image_command(
     // not rotate it again, and the output must not carry the orientation
     // forward or viewers would rotate it a second time (ffmpeg 8 writes it
     // into PNG eXIf). Only the display matrix is dropped: ICC profiles stay.
-    let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-noautorotate".into()];
+    let mut a = global_args();
+    a.push("-noautorotate".into());
     a.extend(literal_input(input).iter().map(|o| o.to_string()));
     a.extend(["-i".into(), file_arg(input).display().to_string()]);
     for (quality, output) in outputs {
@@ -685,7 +697,7 @@ fn image_output_args(output: &Path, plan: &EncodePlan, quality: u32, is_webp: bo
         .map(|e| e.eq_ignore_ascii_case("png"))
         .unwrap_or(false)
     {
-        a.extend(["-compression_level".into(), "100".into()]);
+        a.extend(["-compression_level".into(), format!("{quality}")]);
     } else {
         a.extend(["-q:v".into(), format!("{quality}")]);
     }

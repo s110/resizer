@@ -55,12 +55,12 @@
   .num { font-variant-numeric: tabular-nums; }
 
   header {
-    display: flex; align-items: baseline; justify-content: space-between;
+    display: flex; align-items: baseline; gap: 16px;
     padding: 20px 28px 16px; border-bottom: 1px solid var(--ink);
   }
   .wordmark { font-size: 18px; font-weight: 600; letter-spacing: -0.025em; }
   .wordmark span { color: var(--grey); font-weight: 400; }
-  #ffstatus { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--grey); }
+  #ffstatus { margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--grey); }
   #ffstatus.bad { color: var(--err); }
 
   main {
@@ -290,6 +290,7 @@
 <header>
   <div class="wordmark">RESIZER <span>— medios para kamiru.art</span></div>
   <div id="ffstatus">comprobando ffmpeg…</div>
+  <button class="linkbtn" id="quit">cerrar resizer</button>
 </header>
 
 <main>
@@ -532,16 +533,15 @@ function reflectCap() {
     ? "El peso máximo manda: la calidad se calcula sola."
     : "18 = casi sin pérdida · 32 = archivo mínimo.";
 }
+const saveSettings = () => api("/api/settings", {
+  settings: settingsFromPanel(),
+  out_dir: $("#outdir").value,
+  jobs: +$("#jobsn").value || 4,
+});
 let pushTimer = null;
 function pushSettings() {
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => {
-    api("/api/settings", {
-      settings: settingsFromPanel(),
-      out_dir: $("#outdir").value,
-      jobs: +$("#jobsn").value || 4,
-    }).catch((e) => toast(e.message));
-  }, 250);
+  pushTimer = setTimeout(() => saveSettings().catch((e) => toast(e.message)), 250);
 }
 const PRESET_BOX = {
   hover45: [1080, 1350, true, 10],
@@ -567,11 +567,11 @@ $("#crf").addEventListener("input", () => { $("#crfval").textContent = $("#crf")
 $("#imgq").addEventListener("input", () => { $("#imgqval").textContent = $("#imgq").value; pushSettings(); });
 
 /* ---------- queue rendering ---------- */
-// ffmpeg failures arrive as "ffmpeg failed:" plus the end of its log, and the
-// reason is on the last line of it.
+// ffmpeg failures arrive as "ffmpeg failed:" plus the errors in its log. The
+// first one is the reason, and the rest are what failed because of it.
 function errorLine(error) {
   const lines = error.split("\n").map((l) => l.trim()).filter(Boolean);
-  return lines.length > 1 && lines[0].endsWith(":") ? `${lines[0]} ${lines.at(-1)}` : lines[0] || "";
+  return lines.length > 1 && lines[0].endsWith(":") ? `${lines[0]} ${lines[1]}` : lines[0] || "";
 }
 // One element per entry, kept for as long as the entry is listed: a poll only
 // touches what changed, so the keyboard focus and a half-done click survive it.
@@ -647,25 +647,35 @@ function render() {
   $("#convert").textContent = state.converting ? "Convirtiendo…"
     : ready === 0 && failed > 0 ? "Reintentar" : "Convertir todo";
   $("#clear").disabled = state.converting || total === 0;
+  $("#quit").disabled = state.converting;
 }
 $("#queue").addEventListener("click", (e) => {
   const button = e.target.closest("[data-prev]");
   if (button) showPreview(+button.dataset.prev);
 });
 
+function showClosed() {
+  $("#ffstatus").textContent = "resizer se cerró";
+  $("#ffstatus").classList.add("bad");
+}
 async function loadState() {
   let s;
   try {
     s = await api("/api/state");
   } catch (e) {
-    $("#ffstatus").textContent = "resizer se cerró";
-    $("#ffstatus").classList.add("bad");
+    showClosed();
     return;
   }
   state.entries = s.entries;
   state.converting = s.converting;
   applyFfmpegState(s);
-  if (!$("#outdir").value) $("#outdir").value = s.out_dir;
+  // Never while the field is being edited: someone who emptied it to paste
+  // another folder would paste it after the old one.
+  const outdir = $("#outdir");
+  if (!outdir.value && document.activeElement !== outdir) outdir.value = s.out_dir;
+  const webp = $('#imgfmt option[value="webp"]');
+  webp.disabled = !s.webp;
+  webp.textContent = s.webp ? "webp (recomendado)" : "webp (tu ffmpeg no lo incluye)";
   if (!loadState._init) { panelFromSettings(s.settings); $("#jobsn").value = s.jobs; loadState._init = true; }
   render();
   const busy = s.converting || (s.setup && s.setup.installing);
@@ -786,6 +796,12 @@ async function uploadFile(file) {
 }
 /** Names for a message: the first few, so it stays readable. */
 const some = (names) => names.slice(0, 3).join(", ") + (names.length > 3 ? "…" : "");
+/** Files that failed, together with those that failed for the same reason. */
+function reasons(failed) {
+  const byReason = new Map();
+  for (const { name, why } of failed) byReason.set(why, [...(byReason.get(why) || []), name]);
+  return [...byReason].map(([why, names]) => `${some(names)}: ${why}`).join(" ");
+}
 async function addFiles(files) {
   const media = [...files].filter((f) => /\.(mp4|mov|m4v|mkv|webm|avi|gif|mts|wmv|jpe?g|png|webp|bmp|tiff?|heic)$/i.test(f.name));
   if (!media.length) { toast("Ninguno de esos archivos es imagen o video."); return; }
@@ -808,8 +824,7 @@ async function addFiles(files) {
   if (state.uploaded === state.uploading) state.uploaded = state.uploading = 0;
   render();
   // Together, or each failure would cover the one before.
-  if (failed.length === 1) toast(`${failed[0].name}: ${failed[0].why}`, 8000);
-  if (failed.length > 1) toast(`No pude agregar ${failed.length} archivos: ${some(failed.map((f) => f.name))}`, 8000);
+  if (failed.length) toast(`No pude agregar ${failed.length} archivo${failed.length > 1 ? "s" : ""}. ${reasons(failed)}`, 12000);
 }
 function walkEntry(entry, out) {
   return new Promise((resolve) => {
@@ -866,8 +881,8 @@ async function addFolder() {
     toast((r.added || bad.length
       ? `Agregué ${r.added} archivo${r.added === 1 ? "" : "s"} de la carpeta.`
       : "Los archivos de esa carpeta ya estaban en la lista.") +
-      (bad.length ? ` No pude leer ${bad.length}: ${some(bad)}` : ""),
-      bad.length ? 8000 : undefined);
+      (bad.length ? ` No pude leer ${bad.length}. ${reasons(bad)}` : ""),
+      bad.length ? 12000 : undefined);
     await refresh();
   } catch (e) {
     toast(e.message);
@@ -1005,7 +1020,7 @@ async function showPreview(id) {
   previewPending = true;
   toast("Generando vista previa…", 15000);
   try {
-    await api("/api/settings", { settings: settingsFromPanel(), out_dir: $("#outdir").value, jobs: +$("#jobsn").value || 4 });
+    await saveSettings();
     const p = await api("/api/preview", { id });
     if (seq !== previewSeq) return;
     previewPending = false;
@@ -1064,19 +1079,36 @@ function closeModal() {
 
 /* ---------- actions ---------- */
 $("#convert").addEventListener("click", async () => {
+  // A preview still on its way would open over a file that is converting, and
+  // an upload is deleted once it is converted.
+  closeModal();
   try {
-    await api("/api/settings", { settings: settingsFromPanel(), out_dir: $("#outdir").value, jobs: +$("#jobsn").value || 4 });
+    await saveSettings();
     await api("/api/convert", {});
     refresh();
   } catch (e) { toast(e.message); }
 });
+/** Files taken from a folder are one click away; uploads have to be sent again.
+ *  `sending` counts those that are not in the list yet. */
+function agreesToLoseUploads(question, sending = 0) {
+  const lost = sending + state.entries.filter((e) => e.uploaded && e.status !== "done").length;
+  return !lost || confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ${question}`);
+}
 $("#clear").addEventListener("click", async () => {
-  // Files taken from a folder are one click away; uploads have to be sent again.
-  const lost = state.entries.filter((e) => e.uploaded && e.status !== "done").length;
-  if (lost && !confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ¿Vaciar la lista?`)) return;
+  if (!agreesToLoseUploads("¿Vaciar la lista?")) return;
   try { await api("/api/clear", {}); refresh(); } catch (e) { toast(e.message); }
 });
-$("#openout").addEventListener("click", () => api("/api/open-output", {}).catch(() => {}));
+$("#openout").addEventListener("click", async () => {
+  // A folder typed a moment ago may not have been sent yet.
+  try { await saveSettings(); await api("/api/open-output", {}); } catch (e) { toast(e.message, 8000); }
+});
+$("#quit").addEventListener("click", async () => {
+  if (!agreesToLoseUploads("¿Cerrar resizer?", state.uploading - state.uploaded)) return;
+  // It may be gone before its answer gets here: that is what was asked for.
+  try { await api("/api/quit", {}); } catch (e) { if (e.message !== GONE) { toast(e.message); return; } }
+  showClosed();
+  toast("resizer se cerró. Ya puedes cerrar esta pestaña.", 15000);
+});
 
 /* ---------- boot ---------- */
 refresh();

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -85,6 +85,9 @@ struct Ctx {
     state: Mutex<AppState>,
     scratch: Scratch,
     next_id: AtomicU64,
+    /// Previews asked for so far, and the turn of the one being encoded.
+    previews_asked: AtomicU64,
+    preview_turn: Mutex<()>,
     /// Per-run secret embedded in the served page; state-changing requests
     /// must echo it back, which blocks blind cross-site POSTs from web pages.
     token: String,
@@ -276,10 +279,12 @@ pub fn run(tools: Option<Tools>, port: u16, no_browser: bool) -> Result<(), Stri
         }),
         scratch,
         next_id: AtomicU64::new(1),
+        previews_asked: AtomicU64::new(0),
+        preview_turn: Mutex::new(()),
         token: gen_token(),
     });
 
-    // A handful of request threads: uploads and previews can overlap.
+    // A handful of request threads: uploads can overlap.
     let server = Arc::new(server);
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -347,14 +352,31 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
         (Method::Post, "/api/upload") => api_upload(&mut req, ctx),
         (Method::Post, "/api/folder") => api_folder(&mut req, ctx),
         (Method::Post, "/api/settings") => api_settings(&mut req, ctx),
-        (Method::Post, "/api/preview") => api_preview(&mut req, ctx),
+        (Method::Post, "/api/preview") => {
+            // A preview of a heavy clip takes seconds. On one of the few
+            // threads that answer everything else, a handful of them would
+            // leave the page without answers.
+            let ctx = Arc::clone(ctx);
+            std::thread::spawn(move || {
+                let response = api_preview(&mut req, &ctx);
+                let _ = req.respond(response);
+            });
+            return;
+        }
         (Method::Post, "/api/convert") => api_convert(ctx),
         (Method::Post, "/api/clear") => api_clear(ctx),
-        (Method::Post, "/api/open-output") => {
-            let dir = ctx.state.lock().unwrap().out_dir.clone();
-            let _ = std::fs::create_dir_all(&dir);
-            open_in_os(&dir);
-            ok_json(&serde_json::json!({ "ok": true }))
+        (Method::Post, "/api/open-output") => api_open_output(ctx),
+        (Method::Post, "/api/quit") => {
+            // Read the body before leaving: a connection closed with unread
+            // data is reset, and the page would miss the answer.
+            let _ = read_json_body(&mut req);
+            match leave(ctx) {
+                Ok(_state) => {
+                    let _ = req.respond(ok_json(&serde_json::json!({ "ok": true })));
+                    std::process::exit(0);
+                }
+                Err(why) => err_json(409, why),
+            }
         }
         (Method::Get, p) if p.starts_with("/file/") => {
             // A paused player leaves its response half read for as long as it
@@ -403,7 +425,34 @@ fn tools_of(ctx: &Ctx) -> Option<Tools> {
 
 const NEED_FFMPEG: &str = "ffmpeg todavía no está instalado.";
 
+/// Why a file cannot join the list, for the page. ffprobe's own words are in
+/// English and carry the path of the temp copy, which would also keep files
+/// that fail for the same reason from being told together.
+fn unreadable(error: &str) -> String {
+    match error {
+        ffmpeg::HEIC_TILES => {
+            "resizer todavía no convierte HEIC en mosaico; hay que exportar a jpg o png antes."
+                .into()
+        }
+        e if e.starts_with("failed to run") => e.into(),
+        _ => "contenido dañado, o que no es imagen ni video.".into(),
+    }
+}
+
+/// A conversion error for the page: the one that tells the user what to
+/// choose goes in Spanish, the rest are technical.
+fn conversion_error(error: &str) -> String {
+    match error {
+        ffmpeg::NO_WEBP_ENCODER => "Tu ffmpeg no puede escribir webp (no incluye libwebp): elige \
+             jpg o png, o instala un ffmpeg que lo incluya."
+            .into(),
+        e => e.into(),
+    }
+}
+
 fn api_state(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
+    // Before taking the lock: the first time, this runs ffmpeg.
+    let webp = tools_of(ctx).is_none_or(|t| ffmpeg::has_encoder(&t, "libwebp"));
     let st = ctx.state.lock().unwrap();
     let setup = ctx.setup.lock().unwrap();
     ok_json(&serde_json::json!({
@@ -413,6 +462,7 @@ fn api_state(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
         "jobs": st.jobs,
         "converting": st.converting,
         "ffmpeg_ready": ctx.tools.lock().unwrap().is_some(),
+        "webp": webp,
         "setup": {
             "installing": setup.installing,
             "steps": setup.steps,
@@ -517,6 +567,8 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     // Per-id directory so the temp copy keeps its original filename — output
     // names are derived from it ("clip.mp4" -> "clip-web.mp4").
     let tmp_dir = ctx.scratch.path().join(format!("in-{id}"));
+    // Not while `leave` empties the temp folder.
+    let st = ctx.state.lock().unwrap();
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         return err_json(500, &format!("temp dir: {e}"));
     }
@@ -528,6 +580,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
             return err_json(500, &format!("temp file: {e}"));
         }
     };
+    drop(st);
     // The browser announces the size; fewer bytes means the upload was cut.
     let expected = req.body_length().map(|n| n as u64);
     // Read one byte past the cap so truncation is detected, not silent.
@@ -563,7 +616,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
             st.entries.push(entry);
             ok_json(&serde_json::json!({ "id": id }))
         }
-        Err(e) => reject(415, &format!("No pude leer ese archivo: {e}")),
+        Err(e) => reject(415, &unreadable(&e)),
     }
 }
 
@@ -595,7 +648,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     };
     let new: Vec<PathBuf> = found.into_iter().filter(|f| !listed.contains(f)).collect();
     let mut added = 0;
-    let mut unreadable: Vec<String> = Vec::new();
+    let mut rejected = Vec::new();
     // In batches, so a large folder shows up in the list as it is read.
     for batch in new.chunks(32) {
         let probed = jobs::probe_all(&tools, batch, jobs::default_jobs());
@@ -609,7 +662,13 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
                 .unwrap_or("archivo")
                 .to_string();
             match info {
-                Err(_) => unreadable.push(name),
+                Err(e) => {
+                    let why = match std::fs::File::open(f) {
+                        Ok(_) => unreadable(&e),
+                        Err(_) => "no se puede abrir; revisa sus permisos.".into(),
+                    };
+                    rejected.push(serde_json::json!({ "name": name, "why": why }));
+                }
                 Ok(info) if !listed.contains(f) => {
                     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
                     st.entries
@@ -620,7 +679,7 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
             }
         }
     }
-    ok_json(&serde_json::json!({ "added": added, "unreadable": unreadable }))
+    ok_json(&serde_json::json!({ "added": added, "unreadable": rejected }))
 }
 
 fn api_settings(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -658,6 +717,12 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
         Err(e) => return err_json(400, &e),
     };
     let id = body["id"].as_u64().unwrap_or(0);
+    // One at a time, and only the last one asked for: the page shows no other.
+    let asked = ctx.previews_asked.fetch_add(1, Ordering::Relaxed) + 1;
+    let _turn = ctx.preview_turn.lock().unwrap_or_else(|p| p.into_inner());
+    if ctx.previews_asked.load(Ordering::Relaxed) != asked {
+        return err_json(409, "Se pidió otra vista previa.");
+    }
     let (path, info, settings) = {
         let st = ctx.state.lock().unwrap();
         let Some(e) = st.entries.iter().find(|e| e.id == id) else {
@@ -675,7 +740,7 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
             "width": p.width,
             "height": p.height,
         })),
-        Err(e) => err_json(500, &e),
+        Err(e) => err_json(500, &conversion_error(&e)),
     }
 }
 
@@ -731,6 +796,7 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
             |idx, frac, done| {
                 let mut st = ctx2.state.lock().unwrap();
                 let id = ids[idx];
+                let mut upload = None;
                 if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
                     e.progress = frac;
                     if let Some(item) = done {
@@ -739,13 +805,22 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
                                 e.status = Status::Done;
                                 e.out_path = Some(out.display().to_string());
                                 e.out_size = Some(*out_b);
+                                upload = e.uploaded.then(|| e.path.clone());
                             }
                             Err(msg) => {
                                 e.status = Status::Error;
-                                e.error = Some(msg.clone());
+                                e.error = Some(conversion_error(msg));
                             }
                         }
                     }
+                }
+                drop(st);
+                // A finished entry is not converted or previewed again, so the
+                // copy of an upload would only take up disk until the list is
+                // cleared. A failed one keeps it for the retry.
+                if let Some(path) = upload {
+                    remove_upload(&path);
+                    remove_previews(ctx2.scratch.path(), &format!("preview-{id}."));
                 }
             },
         );
@@ -759,21 +834,55 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
     if st.converting {
         return err_json(409, "Espera a que termine la conversión.");
     }
-    remove_previews(ctx.scratch.path());
+    remove_previews(ctx.scratch.path(), "preview-");
     for e in st.entries.drain(..) {
         if e.uploaded {
-            // Uploads live in their own per-id scratch directory.
-            if let Some(dir) = e.path.parent() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+            remove_upload(&e.path);
         }
     }
     ok_json(&serde_json::json!({ "ok": true }))
 }
 
-fn remove_previews(scratch: &Path) {
+fn api_open_output(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
+    let dir = ctx.state.lock().unwrap().out_dir.clone();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return err_json(
+            400,
+            &format!("No pude crear la carpeta {}: {e}", dir.display()),
+        );
+    }
+    open_in_os(&dir);
+    ok_json(&serde_json::json!({ "ok": true }))
+}
+
+/// Get ready to exit on request: closing the browser tab does not end this
+/// program, and without a window there is nothing else to close. Refused
+/// while something that must not be cut short is running. Keep the state
+/// locked until the exit: an upload that starts meanwhile would write its copy
+/// to a temp folder without a lock file, and those are never swept.
+fn leave(ctx: &Ctx) -> Result<MutexGuard<'_, AppState>, &'static str> {
+    let st = ctx.state.lock().unwrap();
+    if st.converting {
+        return Err("Espera a que termine la conversión.");
+    }
+    if ctx.setup.lock().unwrap().installing {
+        return Err("Espera a que termine la instalación.");
+    }
+    // The next run sweeps whatever cannot be deleted now.
+    let _ = std::fs::remove_dir_all(ctx.scratch.path());
+    Ok(st)
+}
+
+/// Uploads live in their own per-id scratch directory.
+fn remove_upload(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn remove_previews(scratch: &Path, prefix: &str) {
     for f in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
-        if f.file_name().to_string_lossy().starts_with("preview-") {
+        if f.file_name().to_string_lossy().starts_with(prefix) {
             let _ = std::fs::remove_file(f.path());
         }
     }

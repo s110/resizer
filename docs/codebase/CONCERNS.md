@@ -8,7 +8,7 @@ README está al día con el código (se verificó afirmación por afirmación).
 
 | Severidad | Riesgo | Evidencia | Impacto | Acción sugerida |
 |-----------|--------|-----------|---------|-----------------|
-| Media | Sin cancelación: una conversión en curso no se puede abortar desde la GUI ni la CLI (solo matar el proceso) | `src/server.rs::api_convert` (`converting: bool`, sin endpoint de cancelar) | Lotes grandes equivocados obligan a esperar o matar la app; los ffmpeg hijos quedan corriendo si se mata mal | Endpoint `/api/cancel` que mate los hijos y drene la cola |
+| Media | Sin cancelación: una conversión en curso no se puede abortar desde la GUI ni la CLI (solo matar el proceso) | `src/server.rs::api_convert` (`converting: bool`, sin endpoint de cancelar) | Lotes grandes equivocados obligan a esperar o matar la app. Si se mata la GUI, su ffmpeg sigue hasta acabar ese archivo; la siguiente tanda que use el nombre borra los restos (`src/jobs.rs::clear_leftover`) | Endpoint `/api/cancel` que mate los hijos y drene la cola |
 | Media | Sin timeout en procesos hijos: un ffmpeg colgado bloquea su worker para siempre | `src/ffmpeg.rs::{run_with_progress, run_quiet}` (esperas sin límite) | Un archivo patológico congela parte del lote sin mensaje | Timeout configurable o watchdog sobre la falta de progreso |
 | Media | Las fotos HEIC del iPhone (mosaico de tiles) se rechazan. ffprobe da el tamaño de un tile y ffmpeg no aplica `-vf` a la foto unida; además no informa la rotación del conjunto | `src/ffmpeg.rs::parse_probe` (`HEIC_TILES`); reproducido con ffmpeg 8.1.2 y una foto hecha con `sips` | Hay que exportarlas a jpg antes | Decodificarlas primero a PNG con `ffmpeg -i foto.heic` sin filtros (ffmpeg 8 une los tiles y las endereza) y seguir con ese archivo |
 
@@ -44,8 +44,9 @@ ni secretos. Las defensas existentes son deliberadas y están testeadas.
 | Dos pasadas duplican el tiempo de encode cuando hay `max_mb` | `src/ffmpeg.rs::video_commands` | Conversión ~2× más lenta que CRF | Es el trade-off elegido para clavar el presupuesto | Ninguna; documentado |
 | Paralelismo por defecto: mitad de cores, 1–8 | `src/jobs.rs::default_jobs`; GUI permite 1–16 (`api_settings`) | — | ffmpeg ya usa varios hilos por proceso; >8 jobs puede sobresuscribir | Mantener el clamp |
 | Fotos que no caben en el peso máximo | `src/jobs.rs::lower_quality` escribe hasta 6 calidades en una llamada | Unos 80 MB más de pico por ffmpeg con una foto de 24 MP | Lotes de fotos enormes con muchos jobs | Ninguna: a cambio, la foto se decodifica 3 veces en lugar de 9 |
-| Las previas se acumulan en el scratch | `src/jobs.rs::make_preview` (un archivo por petición) | Ninguno a escala actual (cerca de 1 MB cada una) | Bajo: "Vaciar lista" y el siguiente arranque las borran | Borrar la anterior de la misma entrada |
-| Uploads del navegador copian el archivo a temp (hasta 4 GB) | `src/server.rs::api_upload` (`MAX_UPLOAD`) | Doble uso de disco para archivos enormes | Bajo (streaming a disco, no a memoria) | Preferir el modo carpeta para lotes pesados |
+| Las previas se acumulan en el scratch | `src/jobs.rs::make_preview` (un archivo por petición) | Ninguno a escala actual (cerca de 1 MB cada una) | Bajo: se borran al convertir la entrada, con "Vaciar lista", al cerrar y en el siguiente arranque | Borrar la anterior de la misma entrada |
+| Las previas se hacen de una en una | `src/server.rs::api_preview` (`preview_turn`) | Pedir otra espera a que acabe la que está en marcha; las intermedias se saltan | Unos segundos con clips 4K | Matar el ffmpeg de la previa descartada, junto con la cancelación de §1 |
+| Uploads del navegador copian el archivo a temp (hasta 4 GB) | `src/server.rs::api_upload` (`MAX_UPLOAD`) | Doble uso de disco para archivos enormes, hasta que se convierten: la copia se borra al terminar bien | Bajo (streaming a disco, no a memoria) | Preferir el modo carpeta para lotes pesados |
 
 ## 5) Fragile/High-Churn Areas
 

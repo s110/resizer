@@ -226,6 +226,97 @@ fn a_photo_over_the_cap_gives_up_quality_before_resolution() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Sends a signal to a whole process group, as Ctrl-C does in a terminal, and
+/// never leaves one behind when an assertion fails.
+#[cfg(unix)]
+struct Group(std::process::Child);
+
+#[cfg(unix)]
+impl Group {
+    fn signal(&self, name: &str) {
+        let group = format!("-{}", self.0.id());
+        let _ = Command::new("kill")
+            .args(["-s", name, "--", &group])
+            .status();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.signal("KILL");
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_gives_its_name_back_and_a_live_one_keeps_it() {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    require_ffmpeg!();
+    let dir = tmp_dir("interrupted");
+    let src = dir.join("clip.mp4");
+    make_test_video(&src, 8, 1280, 720, true);
+    let out_dir = dir.join("out");
+    let convert = |speed: &str| {
+        let mut cmd = Command::new(bin());
+        cmd.arg("convert").arg(&src).args(["--speed", speed]);
+        cmd.arg("--out").arg(&out_dir);
+        cmd.stdout(std::process::Stdio::null());
+        cmd
+    };
+    let files = || {
+        let mut names: Vec<(String, bool)> = std::fs::read_dir(&out_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| {
+                let empty = e.metadata().map(|m| m.len() == 0).unwrap_or(true);
+                (e.file_name().to_string_lossy().into_owned(), empty)
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let (claim, part) = ("clip-web.mp4", "clip-web.part.mp4");
+
+    // Frozen in the middle of the encode, so that it is still alive while the
+    // second run plans its names, however fast this machine is.
+    let live = Group(convert("slow").process_group(0).spawn().unwrap());
+    let started = Instant::now();
+    while !files().iter().any(|(n, _)| n == part) {
+        assert!(started.elapsed() < Duration::from_secs(60), "never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    live.signal("STOP");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(files().contains(&(claim.into(), true)), "{:?}", files());
+
+    assert!(convert("veryfast").status().unwrap().success());
+    let names: Vec<String> = files().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names,
+        ["clip-web-2.mp4", claim, part],
+        "the live run lost its files"
+    );
+    let second = std::fs::read(out_dir.join("clip-web-2.mp4")).unwrap();
+
+    // Killed without a chance to clean up: the next run does it.
+    drop(live);
+    assert!(convert("veryfast").status().unwrap().success());
+    assert_eq!(
+        files(),
+        [("clip-web-2.mp4".into(), false), (claim.into(), false)],
+        "remains of the interrupted run"
+    );
+    assert!(
+        std::fs::read(out_dir.join("clip-web-2.mp4")).unwrap() == second,
+        "a finished result was touched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn probe_subcommand_reports_media_info() {
     require_ffmpeg!();
