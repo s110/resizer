@@ -6,8 +6,9 @@ Los arreglos posteriores de la rama `feat/magical-volta-aa1d22` figuran en
 cada riesgo con la marca **Arreglado** y su commit. Las referencias
 `path:line` apuntan al código de esa rama (commit `247d069`).
 
-La revisión del 2026-12-24 (rama `fix/correctness-pass`) cambió varias de estas
-máquinas. Sus arreglos llevan la fecha y nombran la función, no la línea.
+Las revisiones del 2026-12-24 (rama `fix/correctness-pass`) y del 2026-12-25
+cambiaron varias de estas máquinas. Sus arreglos llevan la fecha y nombran la
+función, no la línea.
 
 ## 1) Alcance y método
 
@@ -40,7 +41,7 @@ o **hipótesis** (depende de tiempos, del sistema operativo o de ffmpeg).
 | # | Máquina | Codificación del estado | Archivo principal | Riesgo principal |
 |---|---------|-------------------------|-------------------|------------------|
 | 3.1 | Tanda de conversión de la GUI | `Entry.status` + `AppState.converting` + `pollTimer` en la página | `src/server.rs`, `src/ui.html` | La página envía `GET /api/convert`; el servidor solo acepta `POST`. La GUI nunca arranca una conversión (verificado; arreglado en `7de3b60`) |
-| 3.2 | Archivo de salida en disco | Presencia del archivo, tamaño, nombre planificado | `src/jobs.rs` | Un proceso muerto deja un archivo reclamado o parcial; la re-ejecución lo cuenta como ocupado y lo deja ahí (verificado; arreglado en `0c0c94e`: el nombre final ya no queda truncado) |
+| 3.2 | Archivo de salida en disco | Presencia del archivo, tamaño, nombre planificado | `src/jobs.rs` | Un proceso muerto deja un archivo reclamado o parcial; la re-ejecución lo cuenta como ocupado y lo deja ahí (verificado; arreglado en `0c0c94e` y el 2026-12-25: el nombre final ya no queda truncado y la re-ejecución borra los restos) |
 | 3.3 | Pasadas de video y passlog | Índice del bucle de pasadas + archivos `x264-pass-*` en el scratch | `src/jobs.rs`, `src/ffmpeg.rs` | `cleanup_passlog` borra por prefijo: el job 1 borra el passlog del job 10 a 19 (verificado el prefijo; efecto hipótesis; arreglado en `9bc5d77`) |
 | 3.4 | Presupuesto de peso | `max_mb: Option<f64>`, rama PNG, peldaño de la escalera | `src/jobs.rs`, `src/plan.rs` | JPG/WebP en el último peldaño y video bajo el piso de bitrate terminan en éxito por encima del presupuesto (verificado; fotos arregladas el 2026-12-24, video abierto: pide una decisión de producto) |
 | 3.5 | Instalación de ffmpeg | `SetupState.installing` + `error` + `Ctx.tools` + archivos en `data_dir()` | `src/server.rs`, `src/install.rs`, `src/ui.html` | Con `FFMPEG_PATH` roto, toda instalación termina en error sin salida (verificado; arreglado en `2d820bb`: el error nombra la variable) |
@@ -216,19 +217,21 @@ stateDiagram-v2
     Completo --> [*]
     Borrado --> [*]
     Rechazado --> [*]
-    Huerfano --> Ocupado: la re-ejecución lo ve en taken
+    Huerfano --> Planificado: la re-ejecución borra los restos y toma el nombre
 ```
 
 - `Planificado`: el nombre existe solo en memoria.
-- `Reclamado`: archivo vacío creado con `create_new`.
+- `Reclamado`: archivo vacío creado con `create_new` y bloqueado mientras dura
+  la conversión.
 - `Escribiendo`: ffmpeg escribe `<nombre>.part.<ext>` (`-y`). En la escalera
   de imágenes, cada peldaño lo reescribe (máquina 3.4). El reclamo sigue
   vacío.
 - `Completo`: éxito. La re-ejecución lo cuenta como ocupado y elige
   `<stem>-web-2`. El E2E lo comprueba (`tests/e2e_shoot_batch.rs:811`).
-- `Huerfano`: no hay código que lo trate. Es la parte de la máquina que el
-  programa no ve. Desde `0c0c94e` el huérfano es un reclamo vacío más un
-  archivo `.part`. El nombre final nunca guarda bytes parciales.
+- `Huerfano`: un reclamo vacío más un archivo `.part`. El nombre final nunca
+  guarda bytes parciales (`0c0c94e`). Desde el 2026-12-25 se distingue de una
+  conversión viva porque nadie bloquea el reclamo, y `clear_leftover` borra los
+  dos archivos cuando otra tanda quiere ese nombre.
 
 **Invariantes.**
 
@@ -251,9 +254,12 @@ stateDiagram-v2
   **Arreglado** (commit `0c0c94e`): ffmpeg escribe en `<nombre>.part.<ext>` y
   el resultado se renombra sobre el reclamo solo al terminar bien. Tras un
   kill, el nombre final queda vacío y el `.part` delata el corte. Sigue sin
-  haber limpieza al arrancar (ver patrón 3 de la sección 4). Sin test: tras
-  un kill el ffmpeg hijo sigue vivo (3.8), y el estado final depende del
-  tiempo.
+  haber limpieza al arrancar (ver patrón 3 de la sección 4).
+  **Arreglado** (2026-12-25): la re-ejecución toma el mismo nombre y borra los
+  restos (`clear_leftover`). `tests/e2e.rs` lo comprueba con una tanda
+  congelada, que conserva su nombre, y luego muerta, que lo pierde. En Windows,
+  si el ffmpeg huérfano sigue escribiendo el `.part`, el nombre cuenta como
+  ocupado.
 - **R2 (verificado, bajo).** Con Ctrl-C la CLI no llega a
   `src/bin/resizer-cli.rs:315`: el scratch `resizer-cli-<pid>` y sus passlogs
   quedan en el temporal del sistema. El scratch de la GUI nunca se borra; eso
@@ -599,6 +605,11 @@ stateDiagram-v2
   muestra la última respuesta, pero el servidor sigue lanzando los dos ffmpeg.
   **Arreglado** (2026-12-24): cada previa escribe su archivo
   (`preview-{id}.{n}.*`), que "vaciar" borra.
+- **R5 (verificado, medio).** Cada previa ocupaba uno de los cuatro hilos del
+  servidor, también las que la página ya había descartado. Con cinco clips 4K,
+  `/api/state` tardó 25,8 s. **Arreglado** (2026-12-25): la previa usa su
+  propio hilo, se hace una por vez y las intermedias se saltan
+  (`api_preview`). Convertir descarta la previa pendiente.
 - **R4 (verificado, alto).** Un reproductor en pausa deja su respuesta a medio
   leer y retenía uno de los cuatro hilos del servidor. Con cuatro, `/api/state`
   no respondía. **Arreglado** (2026-12-24): cada `GET /file/...` usa su propio
@@ -662,7 +673,13 @@ stateDiagram-v2
   todas las entradas antes de recorrerlas.
 - **R5 (verificado, bajo).** Los fallos de probe en modo carpeta eran
   silenciosos. **Arreglado** (2026-12-24): la respuesta trae `unreadable` y la
-  página nombra los archivos.
+  página nombra los archivos. Desde el 2026-12-25 también da el motivo.
+- **R6 (verificado, medio).** La copia de una subida ya convertida seguía en el
+  scratch hasta vaciar la lista o matar el proceso, que no tenía otra forma de
+  cerrarse. **Arreglado** (2026-12-25): la copia se borra al pasar a `Done`
+  (en `Error` se conserva para el reintento), y "cerrar resizer"
+  (`POST /api/quit`) borra el scratch y termina el proceso, salvo que haya una
+  conversión o una instalación en curso.
 
 ### 3.8) Proceso hijo ffmpeg y parser de progreso
 
@@ -697,7 +714,7 @@ bloquea por una tubería llena. La fracción se limita a `[0, 1]`. Con
 
 **Riesgos.** La máquina es sólida. Los dos riesgos que tiene ya figuran en
 CONCERNS §1: no hay timeout, y no hay cancelación ni muerte de hijos al cerrar
-la app (hipótesis: un kill del proceso padre deja ffmpeg vivo escribiendo en
+la app (verificado: un kill del proceso padre deja ffmpeg vivo escribiendo en
 un archivo `Huerfano` de 3.2).
 
 ### 3.9) Pool de workers de `run_bulk`
@@ -826,9 +843,9 @@ un byte, todo acceso pasa por `get()` y las sumas críticas usan
    3.5 R6). Desde `87792ce` un guard con `Drop` lo apaga al salir del hilo.
 3. **El disco como memoria de estado.** Archivo reclamado, passlog, carpeta
    `download/`, directorios `in-{id}` y previas. El código limpia bien en las
-   rutas de `Result`, pero no tiene recuperación al arrancar. Lo que deja un
-   kill en la carpeta de salida queda para siempre; el scratch se barre al
-   arrancar desde el 2026-12-24. Desde `0c0c94e` la salida usa escritura con
+   rutas de `Result`, pero no tiene recuperación al arrancar. El scratch se
+   barre al arrancar desde el 2026-12-24, y lo que deja un kill en la carpeta
+   de salida se borra al volver a usar ese nombre desde el 2026-12-25. Desde `0c0c94e` la salida usa escritura con
    renombrado final, y lo que queda es un reclamo vacío y un `.part`.
 4. **Escaleras con terminal ambiguo.** El piso de bitrate termina en `Ok`
    aunque no cumpla la meta. La escalera de imágenes hacía lo mismo hasta el

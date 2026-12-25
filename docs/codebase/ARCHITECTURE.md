@@ -40,7 +40,7 @@ entrada (archivo/carpeta)
 GUI: `resizer` → `server::run` → tiny_http en `127.0.0.1:puerto` (4 hilos de
 request) → sirve `ui.html` con un token inyectado → la página hace polling de
 `GET /api/state` y dispara `POST /api/{upload,folder,settings,preview,convert,
-clear,open-output,ffmpeg/install}`. Conversión e instalación corren en hilos
+clear,open-output,quit,ffmpeg/install}`. Conversión e instalación corren en hilos
 en segundo plano y publican su progreso en el estado compartido.
 
 ## 3) Layer/Module Responsibilities

@@ -55,14 +55,15 @@ y unas URLs de descarga de ffmpeg.
 
 ## 5) Observability for Integrations
 
-- Llamadas a ffmpeg: la cola de stderr (últimas ~30 líneas) se conserva y se
-  devuelve en el error (`ffmpeg::run_with_progress`); el progreso se parsea de
-  `-progress pipe:1`.
+- Llamadas a ffmpeg: corren con `-loglevel error`. La cola de stderr (últimas
+  ~30 líneas) se conserva y se devuelve en el error
+  (`ffmpeg::run_with_progress`); la CLI y la página muestran su primera línea,
+  que es la causa. El progreso se parsea de `-progress pipe:1`.
 - Instalación: pasos legibles publicados en `/api/state` (`SetupState.steps`)
   y en stdout de la CLI.
 - No hay métricas ni tracing (aplicación local; no aplica).
-- Los fallos de probe en `api_folder` vuelven en `unreadable`, y la página
-  nombra esos archivos.
+- Los fallos de probe en `api_folder` vuelven en `unreadable` con nombre y
+  motivo (`server::unreadable`), y la página agrupa los archivos por motivo.
 
 ## 6) Evidence
 

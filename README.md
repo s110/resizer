@@ -19,8 +19,9 @@ ffmpeg -hide_banner -encoders | grep libwebp
 ```
 
 Si no aparece nada, elige jpg o png, o instala un build de ffmpeg que incluya
-libwebp. Sin él, resizer marca esas fotos como fallidas con un mensaje que lo
-explica, en vez del error de ffmpeg.
+libwebp. Sin él, la interfaz deja la opción webp desactivada, y las fotos
+`.webp` que conservan su formato quedan como fallidas con un mensaje que lo
+explica.
 
 Las fotos **HEIC** del iPhone se guardan en mosaico y resizer todavía no las
 convierte: expórtalas antes a jpg o png. Si llega una, la rechaza con ese aviso.
@@ -64,6 +65,8 @@ Haz doble clic en `resizer`. Se abre el navegador con la interfaz:
    los mismos píxeles. También hay modo **lado a lado**, y el peso estimado.
 5. **Convertir todo**: procesa varios archivos en paralelo y muestra el
    progreso y el ahorro de peso de cada uno.
+6. Al terminar, pulsa **cerrar resizer** (arriba a la derecha). Cerrar la
+   pestaña no cierra el programa.
 
 ### Auto-ajuste de peso
 
