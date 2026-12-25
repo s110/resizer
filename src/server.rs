@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -371,7 +371,7 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
             // data is reset, and the page would miss the answer.
             let _ = read_json_body(&mut req);
             match leave(ctx) {
-                Ok(()) => {
+                Ok(_state) => {
                     let _ = req.respond(ok_json(&serde_json::json!({ "ok": true })));
                     std::process::exit(0);
                 }
@@ -567,6 +567,8 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
     // Per-id directory so the temp copy keeps its original filename — output
     // names are derived from it ("clip.mp4" -> "clip-web.mp4").
     let tmp_dir = ctx.scratch.path().join(format!("in-{id}"));
+    // Not while `leave` empties the temp folder.
+    let st = ctx.state.lock().unwrap();
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         return err_json(500, &format!("temp dir: {e}"));
     }
@@ -578,6 +580,7 @@ fn api_upload(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
             return err_json(500, &format!("temp file: {e}"));
         }
     };
+    drop(st);
     // The browser announces the size; fewer bytes means the upload was cut.
     let expected = req.body_length().map(|n| n as u64);
     // Read one byte past the cap so truncation is detected, not silent.
@@ -660,7 +663,11 @@ fn api_folder(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec
                 .to_string();
             match info {
                 Err(e) => {
-                    rejected.push(serde_json::json!({ "name": name, "why": unreadable(&e) }));
+                    let why = match std::fs::File::open(f) {
+                        Ok(_) => unreadable(&e),
+                        Err(_) => "no se puede abrir; revisa sus permisos.".into(),
+                    };
+                    rejected.push(serde_json::json!({ "name": name, "why": why }));
                 }
                 Ok(info) if !listed.contains(f) => {
                     let id = ctx.next_id.fetch_add(1, Ordering::Relaxed);
@@ -850,9 +857,12 @@ fn api_open_output(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
 
 /// Get ready to exit on request: closing the browser tab does not end this
 /// program, and without a window there is nothing else to close. Refused
-/// while something that must not be cut short is running.
-fn leave(ctx: &Ctx) -> Result<(), &'static str> {
-    if ctx.state.lock().unwrap().converting {
+/// while something that must not be cut short is running. Keep the state
+/// locked until the exit: an upload that starts meanwhile would write its copy
+/// to a temp folder without a lock file, and those are never swept.
+fn leave(ctx: &Ctx) -> Result<MutexGuard<'_, AppState>, &'static str> {
+    let st = ctx.state.lock().unwrap();
+    if st.converting {
         return Err("Espera a que termine la conversión.");
     }
     if ctx.setup.lock().unwrap().installing {
@@ -860,7 +870,7 @@ fn leave(ctx: &Ctx) -> Result<(), &'static str> {
     }
     // The next run sweeps whatever cannot be deleted now.
     let _ = std::fs::remove_dir_all(ctx.scratch.path());
-    Ok(())
+    Ok(st)
 }
 
 /// Uploads live in their own per-id scratch directory.

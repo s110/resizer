@@ -1088,9 +1088,10 @@ $("#convert").addEventListener("click", async () => {
     refresh();
   } catch (e) { toast(e.message); }
 });
-/** Files taken from a folder are one click away; uploads have to be sent again. */
-function agreesToLoseUploads(question) {
-  const lost = state.entries.filter((e) => e.uploaded && e.status !== "done").length;
+/** Files taken from a folder are one click away; uploads have to be sent again.
+ *  `sending` counts those that are not in the list yet. */
+function agreesToLoseUploads(question, sending = 0) {
+  const lost = sending + state.entries.filter((e) => e.uploaded && e.status !== "done").length;
   return !lost || confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ${question}`);
 }
 $("#clear").addEventListener("click", async () => {
@@ -1102,7 +1103,7 @@ $("#openout").addEventListener("click", async () => {
   try { await saveSettings(); await api("/api/open-output", {}); } catch (e) { toast(e.message, 8000); }
 });
 $("#quit").addEventListener("click", async () => {
-  if (!agreesToLoseUploads("¿Cerrar resizer?")) return;
+  if (!agreesToLoseUploads("¿Cerrar resizer?", state.uploading - state.uploaded)) return;
   // It may be gone before its answer gets here: that is what was asked for.
   try { await api("/api/quit", {}); } catch (e) { if (e.message !== GONE) { toast(e.message); return; } }
   showClosed();

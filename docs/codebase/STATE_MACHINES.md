@@ -679,7 +679,9 @@ stateDiagram-v2
   cerrarse. **Arreglado** (2026-12-25): la copia se borra al pasar a `Done`
   (en `Error` se conserva para el reintento), y "cerrar resizer"
   (`POST /api/quit`) borra el scratch y termina el proceso, salvo que haya una
-  conversión o una instalación en curso.
+  conversión o una instalación en curso. Desde que lo borra hasta que termina
+  mantiene bloqueado el estado: una subida que empezara en medio volvería a
+  crear el scratch sin `.lock`, y ese ya no lo barre nadie.
 
 ### 3.8) Proceso hijo ffmpeg y parser de progreso
 
