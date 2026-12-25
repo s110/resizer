@@ -640,7 +640,8 @@ pub fn video_commands(
 /// Build the ffmpeg invocation that encodes one image to each of `outputs`,
 /// as (quality, file). Decoding a photo costs far more than writing it at web
 /// size, so several qualities in one call cost little more than one.
-/// Quality is in the target encoder's own scale (see plan::image_quality_ladder).
+/// Quality is in the target encoder's own scale (see plan::image_quality_ladder);
+/// for PNG it is the zlib level.
 pub fn image_command(
     input: &Path,
     outputs: &[(u32, &Path)],
@@ -685,7 +686,7 @@ fn image_output_args(output: &Path, plan: &EncodePlan, quality: u32, is_webp: bo
         .map(|e| e.eq_ignore_ascii_case("png"))
         .unwrap_or(false)
     {
-        a.extend(["-compression_level".into(), "100".into()]);
+        a.extend(["-compression_level".into(), format!("{quality}")]);
     } else {
         a.extend(["-q:v".into(), format!("{quality}")]);
     }

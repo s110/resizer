@@ -290,6 +290,12 @@ fn convert_video(
     result
 }
 
+/// zlib levels for PNG. They only trade time for bytes, the pixels are the
+/// same. Level 9 takes several times longer than 6 to save a few percent, so it
+/// is kept for the photo that would otherwise miss the size cap.
+const PNG_LEVEL: u32 = 6;
+const PNG_SLOWEST_LEVEL: u32 = 9;
+
 /// Encode one image and return the plan it was made with: under a size cap
 /// the final dimensions may be smaller than the settings ask for.
 fn convert_image(
@@ -322,11 +328,14 @@ fn convert_image(
     };
 
     match settings.max_mb {
-        // PNG is lossless: there is no quality ladder to walk. Encode once and
-        // be honest if the result cannot meet the budget.
+        // PNG is lossless: there is no quality ladder to walk, only zlib's
+        // slowest level to try. Be honest if the result cannot meet the budget.
         Some(mb) if is_png => {
             let budget = (mb * 1024.0 * 1024.0) as u64;
-            let size = encode(&plan, 0)?;
+            let mut size = encode(&plan, PNG_LEVEL)?;
+            if size > budget {
+                size = encode(&plan, PNG_SLOWEST_LEVEL)?;
+            }
             if size > budget {
                 let _ = std::fs::remove_file(output);
                 return Err(format!(
@@ -384,6 +393,8 @@ fn convert_image(
         None => {
             let q = if is_webp {
                 settings.image_quality.clamp(1, 100) as u32
+            } else if is_png {
+                PNG_LEVEL
             } else {
                 plan::jpeg_q_from_percent(settings.image_quality)
             };
