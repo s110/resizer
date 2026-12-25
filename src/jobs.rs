@@ -349,8 +349,9 @@ fn convert_video(
 }
 
 /// zlib levels for PNG. They only trade time for bytes, the pixels are the
-/// same. Level 9 takes several times longer than 6 to save a few percent, so it
-/// is kept for the photo that would otherwise miss the size cap.
+/// same. Level 9 takes up to ten times longer than 6 and saves 0 to 6 % on
+/// photos and up to a fifth on smooth gradients, so it is kept for the picture
+/// that would otherwise miss the size cap.
 const PNG_LEVEL: u32 = 6;
 const PNG_SLOWEST_LEVEL: u32 = 9;
 
