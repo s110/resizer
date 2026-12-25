@@ -567,11 +567,11 @@ $("#crf").addEventListener("input", () => { $("#crfval").textContent = $("#crf")
 $("#imgq").addEventListener("input", () => { $("#imgqval").textContent = $("#imgq").value; pushSettings(); });
 
 /* ---------- queue rendering ---------- */
-// ffmpeg failures arrive as "ffmpeg failed:" plus the end of its log, and the
-// reason is on the last line of it.
+// ffmpeg failures arrive as "ffmpeg failed:" plus the errors in its log. The
+// first one is the reason, and the rest are what failed because of it.
 function errorLine(error) {
   const lines = error.split("\n").map((l) => l.trim()).filter(Boolean);
-  return lines.length > 1 && lines[0].endsWith(":") ? `${lines[0]} ${lines.at(-1)}` : lines[0] || "";
+  return lines.length > 1 && lines[0].endsWith(":") ? `${lines[0]} ${lines[1]}` : lines[0] || "";
 }
 // One element per entry, kept for as long as the entry is listed: a poll only
 // touches what changed, so the keyboard focus and a half-done click survive it.

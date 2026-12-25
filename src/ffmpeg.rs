@@ -509,6 +509,16 @@ fn parse_rate(s: &str) -> Option<f64> {
     }
 }
 
+/// What every encode starts with. Only errors are logged, so the first line of
+/// a failure is its cause: at the default level the cause sits between the
+/// description of the streams and a "Conversion failed!" that says nothing.
+/// Progress does not depend on the log, it comes through `-progress`.
+fn global_args() -> Vec<String> {
+    ["-hide_banner", "-loglevel", "error", "-y"]
+        .map(String::from)
+        .to_vec()
+}
+
 /// Common video-encode arguments (input through codecs), shared by both passes.
 fn base_video_args(
     input: &Path,
@@ -516,7 +526,7 @@ fn base_video_args(
     x264_preset: &str,
     trim_s: Option<f64>,
 ) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into()];
+    let mut a = global_args();
     a.extend(literal_input(input).iter().map(|o| o.to_string()));
     a.extend(["-i".into(), file_arg(input).display().to_string()]);
     if let Some(t) = trim_s {
@@ -652,7 +662,8 @@ pub fn image_command(
     // not rotate it again, and the output must not carry the orientation
     // forward or viewers would rotate it a second time (ffmpeg 8 writes it
     // into PNG eXIf). Only the display matrix is dropped: ICC profiles stay.
-    let mut a: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-noautorotate".into()];
+    let mut a = global_args();
+    a.push("-noautorotate".into());
     a.extend(literal_input(input).iter().map(|o| o.to_string()));
     a.extend(["-i".into(), file_arg(input).display().to_string()]);
     for (quality, output) in outputs {
