@@ -1,7 +1,7 @@
 /**
  * Browser tests for the parts of the interface that only exist in the page:
  * the ffmpeg setup screen, the enlarged previews, the A/B overlay
- * comparison, the convert / clear / open-output buttons, dropping files,
+ * comparison, the convert / clear / open-output / quit buttons, dropping files,
  * retrying a batch that failed, keyboard focus, narrow windows, and originals
  * the browser cannot show. Run by CI (see .github/workflows/ci.yml):
  *
@@ -12,7 +12,7 @@
 
 import { chromium } from 'playwright-core';
 import { spawn, execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -55,10 +55,12 @@ async function waitForServer(port, timeoutMs = 20000) {
   throw new Error(`server on ${port} never came up`);
 }
 
-async function startServer({ withFfmpeg }) {
+async function startServer({ withFfmpeg, env: extra }) {
   const port = await freePort();
   const home = mkdtempSync(join(tmpdir(), 'resizer-ui-'));
-  const env = { ...process.env, HOME: home, XDG_DATA_HOME: home, LOCALAPPDATA: home };
+  const temp = join(home, 'temp');
+  mkdirSync(temp);
+  const env = { ...process.env, HOME: home, XDG_DATA_HOME: home, LOCALAPPDATA: home, TMPDIR: temp, ...extra };
   if (!withFfmpeg) {
     // No ffmpeg anywhere, but a package manager on PATH (a stub that only
     // answers --version), so the screen has a real choice to offer.
@@ -78,8 +80,11 @@ async function startServer({ withFfmpeg }) {
   child.stdout.resume();
   child.stderr.resume();
   await waitForServer(port);
-  return { child, port, home };
+  return { child, port, home, temp };
 }
+
+/** What the running server keeps in its temp folder. */
+const scratchFiles = (srv) => readdirSync(srv.temp).flatMap((d) => readdirSync(join(srv.temp, d)));
 
 function makeMedia() {
   const dir = mkdtempSync(join(tmpdir(), 'resizer-uimedia-'));
@@ -298,7 +303,14 @@ async function testConvertButtons(browser) {
       null, { timeout: 20000 });
     check('the convert button is enabled with files ready', await page.isEnabled('#convert'));
 
-    await page.fill('#outdir', outDir);
+    // Emptied to paste another folder, which takes the user some seconds: the
+    // page asks for the state meanwhile and must not write the old one back.
+    await page.fill('#outdir', '');
+    for (let i = 0; i < 2; i++) await page.waitForResponse('**/api/state', { timeout: 10000 });
+    await page.waitForTimeout(200);
+    await page.keyboard.insertText(outDir);
+    check('the output folder is not refilled while it is being edited',
+      await page.inputValue('#outdir') === outDir, await page.inputValue('#outdir'));
     await page.click('#convert');
     const reached = await page.waitForFunction(
       () => document.querySelectorAll('#queue .chip.done').length === 2,
@@ -321,15 +333,20 @@ async function testConvertButtons(browser) {
     // "abrir" would launch the system file manager: answer it here, and
     // only check what the page sends.
     let openReq = null;
-    await page.route('**/api/open-output', (route) => {
+    let folderThen = '';
+    await page.route('**/api/open-output', async (route) => {
       openReq = route.request();
+      folderThen = (await (await fetch(`http://127.0.0.1:${srv.port}/api/state`)).json()).out_dir;
       route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
     });
+    const typed = join(srv.home, 'recien-escrita');
+    await page.fill('#outdir', typed);
     await page.click('#openout');
     await page.waitForTimeout(300);
     check('"abrir" sends a POST with the page token',
       openReq && openReq.method() === 'POST' && !!openReq.headers()['x-resizer-token'],
       openReq ? openReq.method() : 'no request');
+    check('"abrir" opens the folder typed a moment ago', folderThen === typed, folderThen);
 
     await page.click('#clear');
     const emptied = await page.waitForFunction(
@@ -408,8 +425,10 @@ async function testDropAndRetry(browser) {
       /rota-1\.jpg/.test(document.querySelector('#toast')?.textContent)
       && /rota-2\.jpg/.test(document.querySelector('#toast').textContent),
     null, { timeout: 20000 }).then(() => true, () => false);
+    const message = await page.textContent('#toast').catch(() => 'no toast');
     check('files dropped next to the box are taken, and the unreadable ones named', told,
-      `${page.url()} ${await page.textContent('#toast').catch(() => 'no toast')}`);
+      `${page.url()} ${message}`);
+    check('the reason they share is given once', message.split('contenido dañado').length === 2, message);
 
     // Emptying the list would throw four uploads away: it asks first.
     let asked = '';
@@ -420,10 +439,17 @@ async function testDropAndRetry(browser) {
 
     // An output folder that cannot exist (its parent is a file): all fail.
     await page.fill('#outdir', join(photo, 'salida'));
+    await page.click('#openout');
+    const refused = await page.waitForFunction(() =>
+      /No pude crear la carpeta/.test(document.querySelector('#toast').textContent),
+    null, { timeout: 10000 }).then(() => true, () => false);
+    check('"abrir" says so when the folder cannot exist', refused, await page.textContent('#toast'));
     await page.click('#convert');
     await page.waitForFunction(() => document.querySelectorAll('#queue .chip.error').length === 4,
       null, { timeout: 30000 }).catch(() => {});
     check('an impossible output folder fails every entry', await chips('error') === 4);
+    const copies = () => scratchFiles(srv).filter((n) => n.startsWith('in-')).length;
+    check('a failed upload keeps its copy for the retry', copies() === 4, `${copies()} copies`);
 
     // Correcting the folder is enough: nothing has to be uploaded again.
     const outDir = join(srv.home, 'salida');
@@ -439,6 +465,22 @@ async function testDropAndRetry(browser) {
     check('the outputs are in the corrected folder',
       ['clip-web.mp4', 'photo-web.jpg', 'retrato-web.jpg', 'detalle-web.jpg']
         .every((n) => existsSync(join(outDir, n))));
+    await page.waitForFunction(() => document.querySelector('#convert').textContent !== 'Convirtiendo…',
+      null, { timeout: 10000 });
+    check('the copies of the uploads go once they are converted', copies() === 0, scratchFiles(srv).join(', '));
+
+    // The only way out of a program without a window. Nothing is left to lose,
+    // so it does not ask.
+    const ended = new Promise((r) => srv.child.once('exit', (code) => r(code)));
+    await page.click('#quit');
+    const code = await Promise.race([ended, new Promise((r) => setTimeout(r, 10000, 'still running'))]);
+    check('"cerrar resizer" ends the program and its temp folder',
+      code === 0 && readdirSync(srv.temp).length === 0, `${code}, ${readdirSync(srv.temp).join(', ')}`);
+    const farewell = await page.waitForFunction(() =>
+      /se cerró/.test(document.querySelector('#ffstatus').textContent)
+      && /cerrar esta pestaña/.test(document.querySelector('#toast').textContent),
+    null, { timeout: 5000 }).then(() => true, () => false);
+    check('and the page says so', farewell, await page.textContent('#toast'));
   } finally {
     await page.close();
     srv.child.kill();
@@ -502,6 +544,43 @@ async function testAwkwardMedia(browser) {
   }
 }
 
+/* ---------------- test 6: several previews at once ---------------- */
+// Each preview takes three seconds here, on any machine: an ffmpeg that waits
+// before writing one stands for a heavy clip.
+async function testPreviewBurst(browser) {
+  console.log('several previews at once');
+  const bin = mkdtempSync(join(tmpdir(), 'resizer-uibin-'));
+  writeFileSync(join(bin, 'ffmpeg'), '#!/bin/sh\ncase "$*" in *preview-*) sleep 3;; esac\nexec ffmpeg "$@"\n');
+  writeFileSync(join(bin, 'ffprobe'), '#!/bin/sh\nexec ffprobe "$@"\n');
+  for (const tool of ['ffmpeg', 'ffprobe']) chmodSync(join(bin, tool), 0o755);
+  const srv = await startServer({ withFfmpeg: true, env: { FFMPEG_PATH: join(bin, 'ffmpeg') } });
+  const mediaDir = makeMedia();
+  for (const n of [2, 3, 4, 5]) copyFileSync(join(mediaDir, 'clip.mp4'), join(mediaDir, `clip${n}.mp4`));
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+  try {
+    await page.goto(`http://127.0.0.1:${srv.port}/`, { waitUntil: 'networkidle' });
+    await page.fill('#folderpath', mediaDir);
+    await page.click('#addfolder');
+    await page.waitForFunction(() => document.querySelectorAll('#queue .row').length === 5,
+      null, { timeout: 20000 });
+    for (const button of await page.$$('[data-prev]')) await button.click();
+    const asked = Date.now();
+    await fetch(`http://127.0.0.1:${srv.port}/api/state`);
+    check('the server still answers while previews are made', Date.now() - asked < 1500,
+      `${Date.now() - asked} ms`);
+    await page.waitForSelector('#modal.open', { timeout: 90000 });
+    const title = await page.textContent('#prevtitle');
+    check('the last preview asked for is the one shown', title.startsWith('clip5.mp4'), title);
+    // The first was under way when the others came: those in between are skipped.
+    const made = scratchFiles(srv).filter((n) => n.startsWith('preview-'));
+    check('the ones nobody waits for are not made', made.length === 2, made.join(', '));
+  } finally {
+    await page.close();
+    srv.child.kill();
+    for (const dir of [srv.home, mediaDir, bin]) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH || undefined,
 });
@@ -511,6 +590,7 @@ try {
   await testConvertButtons(browser);
   await testDropAndRetry(browser);
   await testAwkwardMedia(browser);
+  await testPreviewBurst(browser);
 } finally {
   await browser.close();
 }
