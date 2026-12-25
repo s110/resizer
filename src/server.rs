@@ -366,6 +366,18 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
         (Method::Post, "/api/convert") => api_convert(ctx),
         (Method::Post, "/api/clear") => api_clear(ctx),
         (Method::Post, "/api/open-output") => api_open_output(ctx),
+        (Method::Post, "/api/quit") => {
+            // Read the body before leaving: a connection closed with unread
+            // data is reset, and the page would miss the answer.
+            let _ = read_json_body(&mut req);
+            match leave(ctx) {
+                Ok(()) => {
+                    let _ = req.respond(ok_json(&serde_json::json!({ "ok": true })));
+                    std::process::exit(0);
+                }
+                Err(why) => err_json(409, why),
+            }
+        }
         (Method::Get, p) if p.starts_with("/file/") => {
             // A paused player leaves its response half read for as long as it
             // stays open. On a thread of its own, it does not take one of the
@@ -777,6 +789,7 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
             |idx, frac, done| {
                 let mut st = ctx2.state.lock().unwrap();
                 let id = ids[idx];
+                let mut upload = None;
                 if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
                     e.progress = frac;
                     if let Some(item) = done {
@@ -785,6 +798,7 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
                                 e.status = Status::Done;
                                 e.out_path = Some(out.display().to_string());
                                 e.out_size = Some(*out_b);
+                                upload = e.uploaded.then(|| e.path.clone());
                             }
                             Err(msg) => {
                                 e.status = Status::Error;
@@ -792,6 +806,14 @@ fn api_convert(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
                             }
                         }
                     }
+                }
+                drop(st);
+                // A finished entry is not converted or previewed again, so the
+                // copy of an upload would only take up disk until the list is
+                // cleared. A failed one keeps it for the retry.
+                if let Some(path) = upload {
+                    remove_upload(&path);
+                    remove_previews(ctx2.scratch.path(), &format!("preview-{id}."));
                 }
             },
         );
@@ -805,13 +827,10 @@ fn api_clear(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
     if st.converting {
         return err_json(409, "Espera a que termine la conversión.");
     }
-    remove_previews(ctx.scratch.path());
+    remove_previews(ctx.scratch.path(), "preview-");
     for e in st.entries.drain(..) {
         if e.uploaded {
-            // Uploads live in their own per-id scratch directory.
-            if let Some(dir) = e.path.parent() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+            remove_upload(&e.path);
         }
     }
     ok_json(&serde_json::json!({ "ok": true }))
@@ -829,9 +848,31 @@ fn api_open_output(ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Vec<u8>>> {
     ok_json(&serde_json::json!({ "ok": true }))
 }
 
-fn remove_previews(scratch: &Path) {
+/// Get ready to exit on request: closing the browser tab does not end this
+/// program, and without a window there is nothing else to close. Refused
+/// while something that must not be cut short is running.
+fn leave(ctx: &Ctx) -> Result<(), &'static str> {
+    if ctx.state.lock().unwrap().converting {
+        return Err("Espera a que termine la conversión.");
+    }
+    if ctx.setup.lock().unwrap().installing {
+        return Err("Espera a que termine la instalación.");
+    }
+    // The next run sweeps whatever cannot be deleted now.
+    let _ = std::fs::remove_dir_all(ctx.scratch.path());
+    Ok(())
+}
+
+/// Uploads live in their own per-id scratch directory.
+fn remove_upload(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn remove_previews(scratch: &Path, prefix: &str) {
     for f in std::fs::read_dir(scratch).into_iter().flatten().flatten() {
-        if f.file_name().to_string_lossy().starts_with("preview-") {
+        if f.file_name().to_string_lossy().starts_with(prefix) {
             let _ = std::fs::remove_file(f.path());
         }
     }

@@ -55,12 +55,12 @@
   .num { font-variant-numeric: tabular-nums; }
 
   header {
-    display: flex; align-items: baseline; justify-content: space-between;
+    display: flex; align-items: baseline; gap: 16px;
     padding: 20px 28px 16px; border-bottom: 1px solid var(--ink);
   }
   .wordmark { font-size: 18px; font-weight: 600; letter-spacing: -0.025em; }
   .wordmark span { color: var(--grey); font-weight: 400; }
-  #ffstatus { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--grey); }
+  #ffstatus { margin-left: auto; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--grey); }
   #ffstatus.bad { color: var(--err); }
 
   main {
@@ -290,6 +290,7 @@
 <header>
   <div class="wordmark">RESIZER <span>— medios para kamiru.art</span></div>
   <div id="ffstatus">comprobando ffmpeg…</div>
+  <button class="linkbtn" id="quit">cerrar resizer</button>
 </header>
 
 <main>
@@ -646,19 +647,23 @@ function render() {
   $("#convert").textContent = state.converting ? "Convirtiendo…"
     : ready === 0 && failed > 0 ? "Reintentar" : "Convertir todo";
   $("#clear").disabled = state.converting || total === 0;
+  $("#quit").disabled = state.converting;
 }
 $("#queue").addEventListener("click", (e) => {
   const button = e.target.closest("[data-prev]");
   if (button) showPreview(+button.dataset.prev);
 });
 
+function showClosed() {
+  $("#ffstatus").textContent = "resizer se cerró";
+  $("#ffstatus").classList.add("bad");
+}
 async function loadState() {
   let s;
   try {
     s = await api("/api/state");
   } catch (e) {
-    $("#ffstatus").textContent = "resizer se cerró";
-    $("#ffstatus").classList.add("bad");
+    showClosed();
     return;
   }
   state.entries = s.entries;
@@ -1074,21 +1079,34 @@ function closeModal() {
 
 /* ---------- actions ---------- */
 $("#convert").addEventListener("click", async () => {
+  // A preview still on its way would open over a file that is converting, and
+  // an upload is deleted once it is converted.
+  closeModal();
   try {
     await saveSettings();
     await api("/api/convert", {});
     refresh();
   } catch (e) { toast(e.message); }
 });
-$("#clear").addEventListener("click", async () => {
-  // Files taken from a folder are one click away; uploads have to be sent again.
+/** Files taken from a folder are one click away; uploads have to be sent again. */
+function agreesToLoseUploads(question) {
   const lost = state.entries.filter((e) => e.uploaded && e.status !== "done").length;
-  if (lost && !confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ¿Vaciar la lista?`)) return;
+  return !lost || confirm(`Hay ${lost} archivo${lost > 1 ? "s" : ""} sin convertir que tendrías que volver a subir. ${question}`);
+}
+$("#clear").addEventListener("click", async () => {
+  if (!agreesToLoseUploads("¿Vaciar la lista?")) return;
   try { await api("/api/clear", {}); refresh(); } catch (e) { toast(e.message); }
 });
 $("#openout").addEventListener("click", async () => {
   // A folder typed a moment ago may not have been sent yet.
   try { await saveSettings(); await api("/api/open-output", {}); } catch (e) { toast(e.message, 8000); }
+});
+$("#quit").addEventListener("click", async () => {
+  if (!agreesToLoseUploads("¿Cerrar resizer?")) return;
+  // It may be gone before its answer gets here: that is what was asked for.
+  try { await api("/api/quit", {}); } catch (e) { if (e.message !== GONE) { toast(e.message); return; } }
+  showClosed();
+  toast("resizer se cerró. Ya puedes cerrar esta pestaña.", 15000);
 });
 
 /* ---------- boot ---------- */
