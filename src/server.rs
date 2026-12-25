@@ -85,6 +85,9 @@ struct Ctx {
     state: Mutex<AppState>,
     scratch: Scratch,
     next_id: AtomicU64,
+    /// Previews asked for so far, and the turn of the one being encoded.
+    previews_asked: AtomicU64,
+    preview_turn: Mutex<()>,
     /// Per-run secret embedded in the served page; state-changing requests
     /// must echo it back, which blocks blind cross-site POSTs from web pages.
     token: String,
@@ -276,10 +279,12 @@ pub fn run(tools: Option<Tools>, port: u16, no_browser: bool) -> Result<(), Stri
         }),
         scratch,
         next_id: AtomicU64::new(1),
+        previews_asked: AtomicU64::new(0),
+        preview_turn: Mutex::new(()),
         token: gen_token(),
     });
 
-    // A handful of request threads: uploads and previews can overlap.
+    // A handful of request threads: uploads can overlap.
     let server = Arc::new(server);
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -347,7 +352,17 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
         (Method::Post, "/api/upload") => api_upload(&mut req, ctx),
         (Method::Post, "/api/folder") => api_folder(&mut req, ctx),
         (Method::Post, "/api/settings") => api_settings(&mut req, ctx),
-        (Method::Post, "/api/preview") => api_preview(&mut req, ctx),
+        (Method::Post, "/api/preview") => {
+            // A preview of a heavy clip takes seconds. On one of the few
+            // threads that answer everything else, a handful of them would
+            // leave the page without answers.
+            let ctx = Arc::clone(ctx);
+            std::thread::spawn(move || {
+                let response = api_preview(&mut req, &ctx);
+                let _ = req.respond(response);
+            });
+            return;
+        }
         (Method::Post, "/api/convert") => api_convert(ctx),
         (Method::Post, "/api/clear") => api_clear(ctx),
         (Method::Post, "/api/open-output") => {
@@ -658,6 +673,12 @@ fn api_preview(req: &mut Request, ctx: &Arc<Ctx>) -> Response<std::io::Cursor<Ve
         Err(e) => return err_json(400, &e),
     };
     let id = body["id"].as_u64().unwrap_or(0);
+    // One at a time, and only the last one asked for: the page shows no other.
+    let asked = ctx.previews_asked.fetch_add(1, Ordering::Relaxed) + 1;
+    let _turn = ctx.preview_turn.lock().unwrap_or_else(|p| p.into_inner());
+    if ctx.previews_asked.load(Ordering::Relaxed) != asked {
+        return err_json(409, "Se pidió otra vista previa.");
+    }
     let (path, info, settings) = {
         let st = ctx.state.lock().unwrap();
         let Some(e) = st.entries.iter().find(|e| e.id == id) else {
