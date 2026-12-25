@@ -301,9 +301,9 @@ pub fn convert_file(
         convert_image(tools, input, &partial, &info, settings, scratch).map(|_| on_progress(1.0))
     };
     let out_bytes = std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
-    // Windows cannot replace an open file. Elsewhere the claim stays locked
-    // until the result is in its place.
-    let _claim = (!cfg!(windows)).then_some(claim);
+    // Neither Windows nor a file server lets go of a name that is still open,
+    // so the claim ends an instant before the result takes its place.
+    drop(claim);
     let result = result
         .and_then(|()| match out_bytes {
             0 => Err("output file is empty".to_string()),
